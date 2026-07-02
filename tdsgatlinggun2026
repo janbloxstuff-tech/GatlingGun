@@ -247,20 +247,18 @@ local EspCorner = Instance.new("UICorner")
 EspCorner.CornerRadius = UDim.new(0, 6)
 EspCorner.Parent = EspButton
 
--- 5. Core NPC ESP Backend Engine (LAG-FREE FLICKER REMOVED)
+-- 5. Core NPC ESP Backend Engine (INTELLIGENT HYBRID SYSTEM)
 local npcFolder = workspace:WaitForChild("NPCs")
 local activeEsp = {}
-local cachedTables = {} 
+local cachedTables = {}
 
--- FIXED: Non-blocking async GC background scanner
-local function scanGarbageCollectorFor(npc)
+-- Safely searches registry ONCE per target initialization
+local function locateNpcTable(npc)
     if cachedTables[npc] then return cachedTables[npc] end
     
     local pointer = npc:FindFirstChild("RootPointer")
     if pointer and pointer.Value then
-        local gcObjects = getgc(true)
-        for i = 1, #gcObjects do
-            local v = gcObjects[i]
+        for _, v in pairs(getgc(true)) do
             if typeof(v) == "table" and v.Model == npc and v.Health then
                 cachedTables[npc] = v
                 return v
@@ -273,7 +271,11 @@ end
 local function cleanEspOf(npc)
     if activeEsp[npc] then
         for _, object in pairs(activeEsp[npc]) do
-            if object then object:Destroy() end
+            if typeof(object) == "Instance" then
+                object:Destroy()
+            elseif typeof(object) == "RBXScriptConnection" then
+                object:Disconnect()
+            end
         end
         activeEsp[npc] = nil
     end
@@ -289,17 +291,7 @@ local function applyEsp(npc)
     cleanEspOf(npc)
     activeEsp[npc] = {}
 
-    -- Safe background daemon loop to fetch data completely off the frame thread
-    local keepScanning = true
-    task.spawn(function()
-        while keepScanning and npc:IsDescendantOf(workspace) do
-            local foundTable = scanGarbageCollectorFor(npc)
-            if foundTable then break end
-            task.wait(0.5) -- Scan every half second instead of 60 times a second to drop lag to 0%
-        end
-    end)
-
-    -- Visual Highlight Box
+    -- ALWAYS apply visual highlight box
     local highlight = Instance.new("Highlight")
     highlight.Name = "ESPHighlight_" .. npc.Name
     highlight.Adornee = npc
@@ -311,61 +303,75 @@ local function applyEsp(npc)
     highlight.Parent = ScreenGui
     table.insert(activeEsp[npc], highlight)
 
-    -- Overhead 2D Info Billboard
-    local billboard = Instance.new("BillboardGui")
-    billboard.Name = "ESPTag"
-    billboard.Adornee = primaryPart
-    billboard.Size = UDim2.new(0, 200, 0, 50)
-    billboard.StudsOffset = Vector3.new(0, 3.5, 0)
-    billboard.AlwaysOnTop = true
-    billboard.Enabled = getgenv().npcesp
-    billboard.Parent = ScreenGui
-    table.insert(activeEsp[npc], billboard)
+    -- Attempt to find stats data within 1 second safely
+    local dataTable = nil
+    local startTime = os.clock()
+    
+    while not dataTable and (os.clock() - startTime) < 1.0 do
+        dataTable = locateNpcTable(npc)
+        if not dataTable and npc:FindFirstChild("Humanoid") then break end
+        task.wait(0.1)
+    end
 
-    local infoLabel = Instance.new("TextLabel")
-    infoLabel.Size = UDim2.new(1, 0, 1, 0)
-    infoLabel.BackgroundTransparency = 1
-    infoLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-    infoLabel.TextSize = 13
-    infoLabel.Font = Enum.Font.SourceSansBold
-    infoLabel.TextStrokeTransparency = 0
-    infoLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-    infoLabel.Parent = billboard
+    -- If health data structure exists, generate the Billboard Text tracker
+    if dataTable or npc:FindFirstChild("Humanoid") then
+        local billboard = Instance.new("BillboardGui")
+        billboard.Name = "ESPTag"
+        billboard.Adornee = primaryPart
+        billboard.Size = UDim2.new(0, 200, 0, 50)
+        billboard.StudsOffset = Vector3.new(0, 3.5, 0)
+        billboard.AlwaysOnTop = true
+        billboard.Enabled = getgenv().npcesp
+        billboard.Parent = ScreenGui
+        table.insert(activeEsp[npc], billboard)
 
-    -- Dynamic Live Updating Loop (Strictly Read-Only Pointer Processing)
-    local connection
-    connection = RunService.RenderStepped:Connect(function()
-        if not npc:IsDescendantOf(workspace) or not getgenv().npcesp then
-            keepScanning = false
-            cleanEspOf(npc)
-            if connection then connection:Disconnect() end
-            return
-        end
-        
-        local cleanName = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
-        if cleanName == "" or not cleanName then cleanName = "Enemy Target" end
-        
-        local healthText = nil
-        
-        -- FIXED: Simply checks memory link variable (O(1) speed). Zero lag spikes.
-        local dataTable = cachedTables[npc]
-        if dataTable and dataTable.Health then
-            healthText = string.format("[HP: %d/%d]", math.round(dataTable.Health), math.round(dataTable.MaxHealth))
-        elseif npc:FindFirstChild("Humanoid") then
-            local humanoid = npc.Humanoid
-            healthText = string.format("[HP: %d/%d]", math.round(humanoid.Health), math.round(humanoid.MaxHealth))
-        end
-        
-        -- Formats UI text dynamically: displays only the name if health text is absent
-        if healthText then
-            infoLabel.Text = string.format("%s\n%s", cleanName, healthText)
-        else
-            infoLabel.Text = cleanName
-        end
-    end)
+        local infoLabel = Instance.new("TextLabel")
+        infoLabel.Size = UDim2.new(1, 0, 1, 0)
+        infoLabel.BackgroundTransparency = 1
+        infoLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+        infoLabel.TextSize = 13
+        infoLabel.Font = Enum.Font.SourceSansBold
+        infoLabel.TextStrokeTransparency = 0
+        infoLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+        infoLabel.Parent = billboard
+
+        -- ONLY update the targets that actually qualified for billboard UI
+        local connection
+        connection = RunService.RenderStepped:Connect(function()
+            if not npc:IsDescendantOf(workspace) or not getgenv().npcesp then
+                cleanEspOf(npc)
+                if connection then connection:Disconnect() end
+                return
+            end
+            
+            local cleanName = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
+            local currentHp, maxHp = 0, 0
+            
+            if dataTable and dataTable.Health then
+                currentHp = math.round(dataTable.Health)
+                maxHp = math.round(dataTable.MaxHealth)
+            elseif npc:FindFirstChild("Humanoid") then
+                currentHp = math.round(npc.Humanoid.Health)
+                maxHp = math.round(npc.Humanoid.MaxHealth)
+            end
+            
+            infoLabel.Text = string.format("%s\n[HP: %d/%d]", cleanName, currentHp, maxHp)
+        end)
+        table.insert(activeEsp[npc], connection)
+    else
+        -- Fallback cleanup tracking for Highlight-only targets
+        local fallbackConnection
+        fallbackConnection = npc.AncestryChanged:Connect(function(_, parent)
+            if not parent or not npc:IsDescendantOf(workspace) then
+                cleanEspOf(npc)
+                if fallbackConnection then fallbackConnection:Disconnect() end
+            end
+        end)
+        table.insert(activeEsp[npc], fallbackConnection)
+    end
 end
 
--- Deep scanner function that walks inside subfolders safely
+-- Deep folder safety crawler
 local function processNPCFolder(folder)
     for _, item in pairs(folder:GetChildren()) do
         if item:IsA("Model") then
