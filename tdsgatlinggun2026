@@ -64,7 +64,6 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.DisplayOrder = 999999999
 ScreenGui.Parent = playerGui
 
--- Toggle Button Fixed to Top Left Corner
 local ToggleButton = Instance.new("TextButton")
 ToggleButton.Name = "ToggleButton"
 ToggleButton.Size = UDim2.new(0, 100, 0, 35)
@@ -81,7 +80,6 @@ ToggleCorner.CornerRadius = UDim.new(0, 6)
 ToggleCorner.Parent = ToggleButton
 ToggleButton.Parent = ScreenGui
 
--- Main Panel
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
 MainFrame.Size = UDim2.new(0, 260, 0, 210) 
@@ -94,7 +92,6 @@ local MainCorner = Instance.new("UICorner")
 MainCorner.CornerRadius = UDim.new(0, 8)
 MainCorner.Parent = MainFrame
 
--- Frame Header Title
 local TitleLabel = Instance.new("TextButton")
 TitleLabel.Name = "TitleLabel"
 TitleLabel.Size = UDim2.new(1, 0, 0, 35)
@@ -112,7 +109,6 @@ local TitleCorner = Instance.new("UICorner")
 TitleCorner.CornerRadius = UDim.new(0, 8)
 TitleCorner.Parent = TitleLabel
 
--- Content Frame
 local ContentFrame = Instance.new("Frame")
 ContentFrame.Name = "ContentFrame"
 ContentFrame.Size = UDim2.new(1, 0, 1, -35)
@@ -132,7 +128,6 @@ FramePadding.Parent = ContentFrame
 
 MainFrame.Parent = ScreenGui
 
--- Utility Component Construction for Sliders
 local function createSliderRow(name, labelText, globalVar, minVal, maxVal, isDecimal, layoutOrder)
     local Row = Instance.new("Frame")
     Row.Size = UDim2.new(0, 230, 0, 45)
@@ -247,53 +242,41 @@ local EspCorner = Instance.new("UICorner")
 EspCorner.CornerRadius = UDim.new(0, 6)
 EspCorner.Parent = EspButton
 
--- 5. Core NPC ESP Backend Engine (1-SECOND SCAN DELAY OPTIMIZATION)
+-- 5. Name-Only High Performance ESP Engine
 local npcFolder = workspace:WaitForChild("NPCs")
 local activeEsp = {}
-local cachedTables = {} -- Memory pointer translation registry
-
--- Scans GC once on spawn, avoiding frame-by-frame loop overhead entirely
-local function locateNpcTable(npc)
-    if cachedTables[npc] then return cachedTables[npc] end
-    
-    local pointer = npc:FindFirstChild("RootPointer")
-    if pointer and pointer.Value then
-        for _, v in pairs(getgc(true)) do
-            if typeof(v) == "table" and v.Model == npc and v.Health then
-                cachedTables[npc] = v
-                return v
-            end
-        end
-    end
-    return nil
-end
 
 local function cleanEspOf(npc)
     if activeEsp[npc] then
-        for _, object in pairs(activeEsp[npc]) do
-            if object then object:Destroy() end
+        if activeEsp[npc].Connections then
+            for _, conn in pairs(activeEsp[npc].Connections) do
+                conn:Disconnect()
+            end
+        end
+        if activeEsp[npc].Objects then
+            for _, object in pairs(activeEsp[npc].Objects) do
+                if object then object:Destroy() end
+            end
         end
         activeEsp[npc] = nil
     end
-    cachedTables[npc] = nil
 end
 
 local function applyEsp(npc)
     if not npc:IsA("Model") or npc.Name == "Red" or npc.Name == "Blue" then return end
     
-    -- Force a 1-second checking initialization delay before processing elements
-    task.wait(1.0)
-    
-    -- Ensure target is still valid and ESP state remains active after the wait window
+    task.wait(0.1)
     if not npc:IsDescendantOf(workspace) or not getgenv().npcesp then return end
     
     local primaryPart = npc.PrimaryPart or npc:FindFirstChild("Hitbox") or npc:FindFirstChild("HumanoidRootPart")
     if not primaryPart then return end
 
     cleanEspOf(npc)
-    activeEsp[npc] = {}
+    
+    local objects = {}
+    local connections = {}
 
-    -- Visual Highlight Box
+    -- Visual Highlight 
     local highlight = Instance.new("Highlight")
     highlight.Name = "ESPHighlight_" .. npc.Name
     highlight.Adornee = npc
@@ -301,20 +284,18 @@ local function applyEsp(npc)
     highlight.FillTransparency = 0.5
     highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
     highlight.OutlineTransparency = 0
-    highlight.Enabled = getgenv().npcesp
     highlight.Parent = ScreenGui
-    table.insert(activeEsp[npc], highlight)
+    table.insert(objects, highlight)
 
-    -- Overhead 2D Info Billboard
+    -- Static Name Billboard Tag
     local billboard = Instance.new("BillboardGui")
     billboard.Name = "ESPTag"
     billboard.Adornee = primaryPart
-    billboard.Size = UDim2.new(0, 200, 0, 50)
+    billboard.Size = UDim2.new(0, 200, 0, 30)
     billboard.StudsOffset = Vector3.new(0, 3.5, 0)
     billboard.AlwaysOnTop = true
-    billboard.Enabled = getgenv().npcesp
     billboard.Parent = ScreenGui
-    table.insert(activeEsp[npc], billboard)
+    table.insert(objects, billboard)
 
     local infoLabel = Instance.new("TextLabel")
     infoLabel.Size = UDim2.new(1, 0, 1, 0)
@@ -324,33 +305,25 @@ local function applyEsp(npc)
     infoLabel.Font = Enum.Font.SourceSansBold
     infoLabel.TextStrokeTransparency = 0
     infoLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    infoLabel.Text = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
     infoLabel.Parent = billboard
 
-    -- Dynamic Live Updating Loop (Optimized read paths)
-    local connection
-    connection = RunService.RenderStepped:Connect(function()
-        if not npc:IsDescendantOf(workspace) or not getgenv().npcesp then
-            cleanEspOf(npc)
-            if connection then connection:Disconnect() end
-            return
+    activeEsp[npc] = { Objects = objects, Connections = connections }
+
+    -- Lightweight status check instead of continuous text computation loops
+    task.spawn(function()
+        while npc:IsDescendantOf(workspace) and getgenv().npcesp do
+            task.wait(0.5)
         end
-        
-        local cleanName = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
-        local healthText = "[Active Target]"
-        
-        -- High speed memory cache check
-        local dataTable = locateNpcTable(npc)
-        if dataTable and dataTable.Health then
-            healthText = string.format("[HP: %d/%d]", math.round(dataTable.Health), math.round(dataTable.MaxHealth))
-        elseif npc:FindFirstChild("Humanoid") then
-            healthText = string.format("[HP: %d/%d]", math.round(npc.Humanoid.Health), math.round(npc.Humanoid.MaxHealth))
-        end
-        
-        infoLabel.Text = string.format("%s\n%s", cleanName, healthText)
+        cleanEspOf(npc)
     end)
+    
+    local ancestryConn = npc.AncestryChanged:Connect(function(_, parent)
+        if not parent then cleanEspOf(npc) end
+    end)
+    table.insert(connections, ancestryConn)
 end
 
--- Deep scanner function that walks inside subfolders safely
 local function processNPCFolder(folder)
     for _, item in pairs(folder:GetChildren()) do
         if item:IsA("Model") then
@@ -388,7 +361,6 @@ npcFolder.ChildAdded:Connect(function(child)
     end
 end)
 
--- Esp UI Button Toggle Action
 EspButton.MouseButton1Click:Connect(function()
     getgenv().npcesp = not getgenv().npcesp
     if getgenv().npcesp then
@@ -404,14 +376,11 @@ EspButton.MouseButton1Click:Connect(function()
     end
 end)
 
--- 6. Open/Close Controller Connection
 ToggleButton.MouseButton1Click:Connect(function()
     MainFrame.Visible = not MainFrame.Visible
 end)
 
--- 7. Cross-Platform PC/Mobile Dragging Engine
 local dragging, dragInput, dragStart, startPos
-
 local function update(input)
     local delta = input.Position - dragStart
     MainFrame.Position = UDim2.new(
