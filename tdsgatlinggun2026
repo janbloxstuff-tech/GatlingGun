@@ -6,7 +6,7 @@ local RunService = game:GetService("RunService")
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
--- 1. Setup Core Framework & State Management
+-- Setup Core Framework & State Management
 getgenv().gatlingcooldown = 0.05
 getgenv().multiplytimes = 10
 getgenv().norecoil = true 
@@ -51,12 +51,12 @@ gganim._fireGun = function(arg1)
     arg1:Wait(getgenv().gatlingcooldown)
 end
 
--- 2. Destroy Old GUI Instance if it exists
+-- Destroy Old GUI Instance if it exists
 if playerGui:FindFirstChild("GatlingModGui") then
     playerGui.GatlingModGui:Destroy()
 end
 
--- 3. UI Creation Elements
+-- UI Creation Elements
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "GatlingModGui"
 ScreenGui.ResetOnSpawn = false
@@ -226,7 +226,7 @@ end
 createSliderRow("CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, true, 1)
 createSliderRow("MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, false, 2)
 
--- 4. NPC ESP System Button Creation
+-- NPC ESP System Button Creation
 local EspButton = Instance.new("TextButton")
 EspButton.Name = "EspButton"
 EspButton.Size = UDim2.new(0, 230, 0, 35)
@@ -242,7 +242,7 @@ local EspCorner = Instance.new("UICorner")
 EspCorner.CornerRadius = UDim.new(0, 6)
 EspCorner.Parent = EspButton
 
--- 5. Name-Only High Performance ESP Engine
+-- Name-Only High Performance ESP Engine
 local npcFolder = workspace:WaitForChild("NPCs")
 local activeEsp = {}
 
