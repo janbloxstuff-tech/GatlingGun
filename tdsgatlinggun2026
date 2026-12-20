@@ -14,27 +14,64 @@ getgenv().multiplytimes = 10
 getgenv().norecoil = true
 getgenv().npcesp = false
 getgenv().autoaim = false
-getgenv().aimfov = 250 -- pixels from screen center
+getgenv().aimfov = 400
+getgenv().espcolor = Color3.fromRGB(255, 65, 65) -- User-selected solid color (no rainbow)
+
+local ESP_COLOR_PRESETS = {
+	{ Name = "Red", Color = Color3.fromRGB(255, 65, 65) },
+	{ Name = "Cyan", Color = Color3.fromRGB(0, 200, 255) },
+	{ Name = "Lime", Color = Color3.fromRGB(80, 235, 110) },
+	{ Name = "Gold", Color = Color3.fromRGB(255, 195, 45) },
+	{ Name = "Violet", Color = Color3.fromRGB(185, 95, 255) },
+}
+local currentColorIndex = 1
 
 -- Hooks into game networking and animators
 local ggchannel = require(game:GetService("ReplicatedStorage").Resources.Universal.NewNetwork).Channel("GatlingGun")
 local gganim = require(game:GetService("ReplicatedStorage").Content.Tower["Gatling Gun"].Animator)
+local camcontroller = require(game:GetService("ReplicatedStorage").Content.Tower["Gatling Gun"].Animator.CameraController)
 
 local npcFolder = Workspace:WaitForChild("NPCs")
 
-local function getTargetPart(npc)
-	if not npc or not npc:IsA("Model") then return nil end
-	return npc:FindFirstChild("Head")
-		or npc.PrimaryPart
-		or npc:FindFirstChild("Hitbox")
-		or npc:FindFirstChild("HumanoidRootPart")
+local function isTeamContainer(inst)
+	return inst.Name == "Red" or inst.Name == "Blue"
 end
 
-local function isValidTarget(npc)
-	if not npc:IsA("Model") or npc.Name == "Red" or npc.Name == "Blue" then
-		return false
+local function isNpcModel(model)
+	if not model or not model:IsA("Model") then return false end
+	if isTeamContainer(model) then return false end
+	if not model:IsDescendantOf(npcFolder) then return false end
+	-- Skip models nested inside another NPC model (e.g. accessories/sub-models)
+	local parent = model.Parent
+	while parent and parent ~= npcFolder do
+		if parent:IsA("Model") and not isTeamContainer(parent) then
+			return false
+		end
+		parent = parent.Parent
 	end
-	if not npc:IsDescendantOf(npcFolder) then
+	return true
+end
+
+local function getTargetPart(npc)
+	if not npc or not npc:IsA("Model") then return nil end
+	local hitbox = npc:FindFirstChild("Hitbox")
+	if hitbox and hitbox:IsA("BasePart") then return hitbox end
+	if npc.PrimaryPart and npc.PrimaryPart:IsA("BasePart") then return npc.PrimaryPart end
+	local hrp = npc:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then return hrp end
+	local head = npc:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then return head end
+	for _, desc in ipairs(npc:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function isAliveNpc(npc)
+	local attrHp = npc:GetAttribute("Health")
+	if typeof(attrHp) == "number" and attrHp <= 0 then
 		return false
 	end
 	local humanoid = npc:FindFirstChildOfClass("Humanoid")
@@ -44,34 +81,56 @@ local function isValidTarget(npc)
 	return getTargetPart(npc) ~= nil
 end
 
-local function findBestAutoAimTarget()
-	if not camera then camera = Workspace.CurrentCamera end
-	if not camera then return nil end
+local function findBestAimTarget()
+	camera = Workspace.CurrentCamera
+	if not camera then return nil, nil end
 
 	local viewportCenter = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
-	local bestPart = nil
+	local bestPart, bestPos = nil, nil
 	local bestScore = math.huge
 
 	for _, desc in ipairs(npcFolder:GetDescendants()) do
-		if desc:IsA("Model") and isValidTarget(desc) then
+		if desc:IsA("Model") and isNpcModel(desc) and isAliveNpc(desc) then
 			local part = getTargetPart(desc)
-			local screenPos, onScreen = camera:WorldToViewportPoint(part.Position)
+			local aimPos = part.Position
+			local screenPos, onScreen = camera:WorldToViewportPoint(aimPos)
 			if onScreen and screenPos.Z > 0 then
 				local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - viewportCenter).Magnitude
 				if screenDist <= getgenv().aimfov then
-					local worldDist = (part.Position - camera.CFrame.Position).Magnitude
-					local score = screenDist + (worldDist * 0.15)
+					local worldDist = (aimPos - camera.CFrame.Position).Magnitude
+					local score = screenDist + (worldDist * 0.1)
 					if score < bestScore then
 						bestScore = score
 						bestPart = part
+						bestPos = aimPos
 					end
 				end
 			end
 		end
 	end
 
-	return bestPart
+	return bestPart, bestPos
 end
+
+-- Soft camera assist outside _fireGun so CameraController doesn't overwrite it
+local lockedAimPart = nil
+RunService:BindToRenderStep("GatlingAutoAimAssist", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	if not getgenv().autoaim then
+		lockedAimPart = nil
+		return
+	end
+	camera = Workspace.CurrentCamera
+	if not camera then return end
+
+	local part, pos = findBestAimTarget()
+	lockedAimPart = part
+	if part and pos then
+		local currentCF = camera.CFrame
+		local desiredCF = CFrame.lookAt(currentCF.Position, pos)
+		local alpha = math.clamp(dt * 14, 0, 1)
+		camera.CFrame = currentCF:Lerp(desiredCF, alpha)
+	end
+end)
 
 gganim._fireGun = function(arg1)
 	local canFire = true
@@ -84,8 +143,6 @@ gganim._fireGun = function(arg1)
 			canFire = arg1.Replicator:Get("CanFire")
 		end
 	end
-
-	local camcontroller = require(game:GetService("ReplicatedStorage").Content.Tower["Gatling Gun"].Animator.CameraController)
 
 	if canFire then
 		arg1:_fire(camcontroller.position)
@@ -101,13 +158,11 @@ gganim._fireGun = function(arg1)
 
 	local targetPosition = camcontroller.result and camcontroller.result.Position or camcontroller.position
 	if getgenv().autoaim then
-		local targetPart = findBestAutoAimTarget()
-		if targetPart then
-			targetPosition = targetPart.Position
-			if camera then
-				local lookCF = CFrame.lookAt(camera.CFrame.Position, targetPosition)
-				camera.CFrame = camera.CFrame:Lerp(lookCF, 0.35)
-			end
+		local _, aimPos = findBestAimTarget()
+		if aimPos then
+			targetPosition = aimPos
+		elseif lockedAimPart and lockedAimPart.Parent then
+			targetPosition = lockedAimPart.Position
 		end
 	end
 
@@ -133,7 +188,6 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.DisplayOrder = 999999999
 ScreenGui.Parent = playerGui
 
--- Dedicated folder for Highlights so they persist cleanly
 local EspHighlightFolder = Instance.new("Folder")
 EspHighlightFolder.Name = "GatlingEspHighlights"
 EspHighlightFolder.Parent = ScreenGui
@@ -156,8 +210,8 @@ ToggleButton.Parent = ScreenGui
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(0, 270, 0, 295)
-MainFrame.Position = UDim2.new(0.5, -135, 0.4, -145)
+MainFrame.Size = UDim2.new(0, 274, 0, 340)
+MainFrame.Position = UDim2.new(0.5, -137, 0.4, -170)
 MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 MainFrame.BorderSizePixel = 0
 MainFrame.Visible = true
@@ -212,7 +266,7 @@ end
 local function createSliderRow(name, labelText, globalVar, minVal, maxVal, stepVal, isDecimal, layoutOrder)
 	local Row = Instance.new("Frame")
 	Row.Name = name
-	Row.Size = UDim2.new(0, 244, 0, 52)
+	Row.Size = UDim2.new(0, 248, 0, 52)
 	Row.BackgroundTransparency = 1
 	Row.LayoutOrder = layoutOrder
 
@@ -340,7 +394,7 @@ createSliderRow("MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100
 -- Auto Aim Toggle Button
 local AutoAimButton = Instance.new("TextButton")
 AutoAimButton.Name = "AutoAimButton"
-AutoAimButton.Size = UDim2.new(0, 244, 0, 35)
+AutoAimButton.Size = UDim2.new(0, 248, 0, 35)
 AutoAimButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
 AutoAimButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 AutoAimButton.TextSize = 14
@@ -367,7 +421,7 @@ end)
 -- NPC ESP System Button Creation
 local EspButton = Instance.new("TextButton")
 EspButton.Name = "EspButton"
-EspButton.Size = UDim2.new(0, 244, 0, 35)
+EspButton.Size = UDim2.new(0, 248, 0, 35)
 EspButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
 EspButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 EspButton.TextSize = 14
@@ -380,49 +434,73 @@ local EspCorner = Instance.new("UICorner")
 EspCorner.CornerRadius = UDim.new(0, 6)
 EspCorner.Parent = EspButton
 
--- Persistent Color-Changing ESP Engine
-local activeEsp = {}
-local espHue = 0
+-- Color Picker Row (cycles solid presets, never rainbow)
+local ColorButton = Instance.new("TextButton")
+ColorButton.Name = "ColorButton"
+ColorButton.Size = UDim2.new(0, 248, 0, 35)
+ColorButton.BackgroundColor3 = ESP_COLOR_PRESETS[currentColorIndex].Color
+ColorButton.TextColor3 = Color3.fromRGB(15, 15, 20)
+ColorButton.TextSize = 14
+ColorButton.Font = Enum.Font.SourceSansBold
+ColorButton.Text = "ESP Color: " .. ESP_COLOR_PRESETS[currentColorIndex].Name
+ColorButton.LayoutOrder = 5
+ColorButton.Parent = ContentFrame
 
-local function cleanEspOf(npc)
-	local entry = activeEsp[npc]
-	if not entry then return end
-	for _, conn in ipairs(entry.Connections) do
-		conn:Disconnect()
-	end
-	for _, obj in ipairs(entry.Objects) do
-		if obj and obj.Parent then
-			obj:Destroy()
+local ColorCorner = Instance.new("UICorner")
+ColorCorner.CornerRadius = UDim.new(0, 6)
+ColorCorner.Parent = ColorButton
+
+-- Immutable Highlight Registry: once created for an NPC, it is NEVER replaced
+local espRegistry = {}
+
+local function applyChosenColorToAllHighlights()
+	local chosen = getgenv().espcolor
+	for npc, entry in pairs(espRegistry) do
+		local hl = entry.Highlight
+		if hl and hl.Parent then
+			hl.FillColor = chosen
+			hl.OutlineColor = chosen
+			hl.Enabled = getgenv().npcesp and npc.Parent ~= nil
+		end
+		if entry.Billboard then
+			entry.Billboard.Enabled = getgenv().npcesp and npc.Parent ~= nil
 		end
 	end
-	activeEsp[npc] = nil
 end
 
-local function applyEsp(npc)
-	if not getgenv().npcesp then return end
-	if not npc:IsA("Model") or npc.Name == "Red" or npc.Name == "Blue" then return end
+ColorButton.MouseButton1Click:Connect(function()
+	currentColorIndex = (currentColorIndex % #ESP_COLOR_PRESETS) + 1
+	local preset = ESP_COLOR_PRESETS[currentColorIndex]
+	getgenv().espcolor = preset.Color
+	ColorButton.BackgroundColor3 = preset.Color
+	ColorButton.Text = "ESP Color: " .. preset.Name
+	applyChosenColorToAllHighlights()
+end)
+
+local function ensureEspForNpc(npc)
+	if not isNpcModel(npc) then return end
+	if espRegistry[npc] then
+		-- Never replace an existing Highlight; just keep Adornee & Enabled synced
+		local entry = espRegistry[npc]
+		if entry.Highlight and entry.Highlight.Parent then
+			entry.Highlight.Adornee = npc
+			entry.Highlight.Enabled = getgenv().npcesp
+		end
+		return
+	end
 
 	local primaryPart = getTargetPart(npc)
 	if not primaryPart then return end
 
-	-- Reuse existing highlight if already created so it never flickers
-	local existing = activeEsp[npc]
-	if existing and existing.Highlight then
-		existing.Highlight.Adornee = npc
-		existing.Highlight.Enabled = true
-		return
-	end
-
-	cleanEspOf(npc)
-
 	local highlight = Instance.new("Highlight")
 	highlight.Name = "ESPHighlight_" .. npc.Name
 	highlight.Adornee = npc
-	highlight.FillColor = Color3.fromRGB(255, 65, 65)
+	highlight.FillColor = getgenv().espcolor
 	highlight.FillTransparency = 0.45
-	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+	highlight.OutlineColor = getgenv().espcolor
 	highlight.OutlineTransparency = 0
 	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Enabled = getgenv().npcesp
 	highlight.Parent = EspHighlightFolder
 
 	local billboard = Instance.new("BillboardGui")
@@ -431,6 +509,7 @@ local function applyEsp(npc)
 	billboard.Size = UDim2.new(0, 200, 0, 30)
 	billboard.StudsOffset = Vector3.new(0, 3.5, 0)
 	billboard.AlwaysOnTop = true
+	billboard.Enabled = getgenv().npcesp
 	billboard.Parent = ScreenGui
 
 	local infoLabel = Instance.new("TextLabel")
@@ -444,60 +523,28 @@ local function applyEsp(npc)
 	infoLabel.Text = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
 	infoLabel.Parent = billboard
 
-	local connections = {}
-	table.insert(connections, npc.AncestryChanged:Connect(function(_, parent)
-		if not parent then
-			cleanEspOf(npc)
-		end
-	end))
-
-	activeEsp[npc] = {
+	espRegistry[npc] = {
 		Highlight = highlight,
-		Objects = { highlight, billboard },
-		Connections = connections
+		Billboard = billboard,
 	}
 end
 
--- Continuously cycle Highlight colors & keep Adornees attached while ESP is ON
-RunService.RenderStepped:Connect(function(dt)
-	if not getgenv().npcesp then return end
-
-	espHue = (espHue + dt * 0.25) % 1
-	local fillColor = Color3.fromHSV(espHue, 0.85, 1)
-	local outlineColor = Color3.fromHSV((espHue + 0.5) % 1, 0.4, 1)
-
-	for npc, entry in pairs(activeEsp) do
-		if npc and npc.Parent and npc:IsDescendantOf(Workspace) then
-			if entry.Highlight then
-				entry.Highlight.Adornee = npc
-				entry.Highlight.Enabled = true
-				entry.Highlight.FillColor = fillColor
-				entry.Highlight.OutlineColor = outlineColor
-			end
-		else
-			cleanEspOf(npc)
-		end
-	end
-end)
-
-local function processNPCFolder(folder)
-	for _, item in ipairs(folder:GetChildren()) do
-		if item:IsA("Model") then
-			if item.Name == "Red" or item.Name == "Blue" then
-				processNPCFolder(item)
-			else
-				applyEsp(item)
-			end
-		elseif item:IsA("Folder") then
-			processNPCFolder(item)
+local function scanExistingNpcs()
+	for _, desc in ipairs(npcFolder:GetDescendants()) do
+		if desc:IsA("Model") and isNpcModel(desc) then
+			ensureEspForNpc(desc)
 		end
 	end
 end
 
+scanExistingNpcs()
+
 npcFolder.DescendantAdded:Connect(function(desc)
-	if getgenv().npcesp and desc:IsA("Model") then
+	if desc:IsA("Model") then
 		task.defer(function()
-			applyEsp(desc)
+			if desc.Parent and isNpcModel(desc) then
+				ensureEspForNpc(desc)
+			end
 		end)
 	end
 end)
@@ -507,14 +554,12 @@ EspButton.MouseButton1Click:Connect(function()
 	if getgenv().npcesp then
 		EspButton.Text = "NPC ESP: ON"
 		EspButton.BackgroundColor3 = Color3.fromRGB(50, 150, 80)
-		processNPCFolder(npcFolder)
+		scanExistingNpcs()
 	else
 		EspButton.Text = "NPC ESP: OFF"
 		EspButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
-		for npc in pairs(activeEsp) do
-			cleanEspOf(npc)
-		end
 	end
+	applyChosenColorToAllHighlights()
 end)
 
 ToggleButton.MouseButton1Click:Connect(function()
