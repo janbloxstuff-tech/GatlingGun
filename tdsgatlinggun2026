@@ -1,21 +1,19 @@
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
-local camera = Workspace.CurrentCamera
 
 -- Setup Core Framework & State Management
 getgenv().gatlingcooldown = 0.05
 getgenv().multiplytimes = 10
 getgenv().norecoil = true
 getgenv().npcesp = false
-getgenv().autoaim = false
-getgenv().aimfov = 400
-getgenv().espcolor = Color3.fromRGB(255, 65, 65) -- User-selected solid color (no rainbow)
+getgenv().espcolor = Color3.fromRGB(255, 65, 65)
 
 local ESP_COLOR_PRESETS = {
 	{ Name = "Red", Color = Color3.fromRGB(255, 65, 65) },
@@ -23,13 +21,52 @@ local ESP_COLOR_PRESETS = {
 	{ Name = "Lime", Color = Color3.fromRGB(80, 235, 110) },
 	{ Name = "Gold", Color = Color3.fromRGB(255, 195, 45) },
 	{ Name = "Violet", Color = Color3.fromRGB(185, 95, 255) },
+	{ Name = "Coral", Color = Color3.fromRGB(255, 125, 95) },
+	{ Name = "Teal", Color = Color3.fromRGB(45, 215, 195) },
+	{ Name = "Magenta", Color = Color3.fromRGB(240, 80, 190) },
+	{ Name = "White", Color = Color3.fromRGB(245, 245, 250) },
 }
 local currentColorIndex = 1
 
+-- Clean up any leftover auto-aim binding from prior executions
+pcall(function()
+	RunService:UnbindFromRenderStep("GatlingAutoAimAssist")
+end)
+
+-- RemoteEvent intercept hooks (guarded so re-running never stacks hooks or alters ESP)
+local remoteEvent = ReplicatedStorage:FindFirstChild("RemoteEvent")
+if remoteEvent and not getgenv().gatlingHooksInstalled and typeof(hookmetamethod) == "function" and typeof(hookfunction) == "function" then
+	getgenv().gatlingHooksInstalled = true
+
+	local mtHook
+	mtHook = hookmetamethod(game, "__namecall", function(...)
+		local self = ...
+		if rawequal(self, remoteEvent) and getnamecallmethod() == "FireServer" then
+			local args = table.pack(...)
+			local result = table.pack(mtHook(self, table.unpack(args, 1, args.n)))
+			print(("Intercepted (__namecall) %s:FireServer()"):format(remoteEvent.Name), select(2, ...))
+			return table.unpack(result, 1, result.n)
+		end
+		return mtHook(...)
+	end)
+
+	local oldFireServer
+	oldFireServer = hookfunction(remoteEvent.FireServer, function(...)
+		local self = ...
+		if rawequal(self, remoteEvent) then
+			local args = table.pack(...)
+			local result = table.pack(oldFireServer(table.unpack(args, 1, args.n)))
+			print(("Intercepted (__index) %s:FireServer()"):format(remoteEvent.Name), select(2, ...))
+			return table.unpack(result, 1, result.n)
+		end
+		return oldFireServer(...)
+	end)
+end
+
 -- Hooks into game networking and animators
-local ggchannel = require(game:GetService("ReplicatedStorage").Resources.Universal.NewNetwork).Channel("GatlingGun")
-local gganim = require(game:GetService("ReplicatedStorage").Content.Tower["Gatling Gun"].Animator)
-local camcontroller = require(game:GetService("ReplicatedStorage").Content.Tower["Gatling Gun"].Animator.CameraController)
+local ggchannel = require(ReplicatedStorage.Resources.Universal.NewNetwork).Channel("GatlingGun")
+local gganim = require(ReplicatedStorage.Content.Tower["Gatling Gun"].Animator)
+local camcontroller = require(ReplicatedStorage.Content.Tower["Gatling Gun"].Animator.CameraController)
 
 local npcFolder = Workspace:WaitForChild("NPCs")
 
@@ -41,7 +78,6 @@ local function isNpcModel(model)
 	if not model or not model:IsA("Model") then return false end
 	if isTeamContainer(model) then return false end
 	if not model:IsDescendantOf(npcFolder) then return false end
-	-- Skip models nested inside another NPC model (e.g. accessories/sub-models)
 	local parent = model.Parent
 	while parent and parent ~= npcFolder do
 		if parent:IsA("Model") and not isTeamContainer(parent) then
@@ -69,69 +105,6 @@ local function getTargetPart(npc)
 	return nil
 end
 
-local function isAliveNpc(npc)
-	local attrHp = npc:GetAttribute("Health")
-	if typeof(attrHp) == "number" and attrHp <= 0 then
-		return false
-	end
-	local humanoid = npc:FindFirstChildOfClass("Humanoid")
-	if humanoid and humanoid.Health <= 0 then
-		return false
-	end
-	return getTargetPart(npc) ~= nil
-end
-
-local function findBestAimTarget()
-	camera = Workspace.CurrentCamera
-	if not camera then return nil, nil end
-
-	local viewportCenter = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
-	local bestPart, bestPos = nil, nil
-	local bestScore = math.huge
-
-	for _, desc in ipairs(npcFolder:GetDescendants()) do
-		if desc:IsA("Model") and isNpcModel(desc) and isAliveNpc(desc) then
-			local part = getTargetPart(desc)
-			local aimPos = part.Position
-			local screenPos, onScreen = camera:WorldToViewportPoint(aimPos)
-			if onScreen and screenPos.Z > 0 then
-				local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - viewportCenter).Magnitude
-				if screenDist <= getgenv().aimfov then
-					local worldDist = (aimPos - camera.CFrame.Position).Magnitude
-					local score = screenDist + (worldDist * 0.1)
-					if score < bestScore then
-						bestScore = score
-						bestPart = part
-						bestPos = aimPos
-					end
-				end
-			end
-		end
-	end
-
-	return bestPart, bestPos
-end
-
--- Soft camera assist outside _fireGun so CameraController doesn't overwrite it
-local lockedAimPart = nil
-RunService:BindToRenderStep("GatlingAutoAimAssist", Enum.RenderPriority.Camera.Value + 1, function(dt)
-	if not getgenv().autoaim then
-		lockedAimPart = nil
-		return
-	end
-	camera = Workspace.CurrentCamera
-	if not camera then return end
-
-	local part, pos = findBestAimTarget()
-	lockedAimPart = part
-	if part and pos then
-		local currentCF = camera.CFrame
-		local desiredCF = CFrame.lookAt(currentCF.Position, pos)
-		local alpha = math.clamp(dt * 14, 0, 1)
-		camera.CFrame = currentCF:Lerp(desiredCF, alpha)
-	end
-end)
-
 gganim._fireGun = function(arg1)
 	local canFire = true
 
@@ -147,7 +120,7 @@ gganim._fireGun = function(arg1)
 	if canFire then
 		arg1:_fire(camcontroller.position)
 		if not getgenv().norecoil then
-			local stores = require(game:GetService("ReplicatedStorage").Client.Interfaces.Stores)
+			local stores = require(ReplicatedStorage.Client.Interfaces.Stores)
 			stores.CrosshairStore.store:dispatch({
 				["type"] = "addSpread",
 				["spread"] = arg1.Stats.Attributes.SpreadAdd or 10
@@ -157,15 +130,6 @@ gganim._fireGun = function(arg1)
 	end
 
 	local targetPosition = camcontroller.result and camcontroller.result.Position or camcontroller.position
-	if getgenv().autoaim then
-		local _, aimPos = findBestAimTarget()
-		if aimPos then
-			targetPosition = aimPos
-		elseif lockedAimPart and lockedAimPart.Parent then
-			targetPosition = lockedAimPart.Position
-		end
-	end
-
 	if targetPosition then
 		for _ = 1, getgenv().multiplytimes do
 			ggchannel:fireServer("Fire", targetPosition, Workspace:GetAttribute("Sync"), Workspace:GetServerTimeNow())
@@ -210,8 +174,8 @@ ToggleButton.Parent = ScreenGui
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(0, 274, 0, 340)
-MainFrame.Position = UDim2.new(0.5, -137, 0.4, -170)
+MainFrame.Size = UDim2.new(0, 274, 0, 296)
+MainFrame.Position = UDim2.new(0.5, -137, 0.4, -148)
 MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 MainFrame.BorderSizePixel = 0
 MainFrame.Visible = true
@@ -391,33 +355,6 @@ end
 createSliderRow("CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, 0.01, true, 1)
 createSliderRow("MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, 1, false, 2)
 
--- Auto Aim Toggle Button
-local AutoAimButton = Instance.new("TextButton")
-AutoAimButton.Name = "AutoAimButton"
-AutoAimButton.Size = UDim2.new(0, 248, 0, 35)
-AutoAimButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
-AutoAimButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-AutoAimButton.TextSize = 14
-AutoAimButton.Font = Enum.Font.SourceSansBold
-AutoAimButton.Text = "AUTO AIM: OFF"
-AutoAimButton.LayoutOrder = 3
-AutoAimButton.Parent = ContentFrame
-
-local AutoAimCorner = Instance.new("UICorner")
-AutoAimCorner.CornerRadius = UDim.new(0, 6)
-AutoAimCorner.Parent = AutoAimButton
-
-AutoAimButton.MouseButton1Click:Connect(function()
-	getgenv().autoaim = not getgenv().autoaim
-	if getgenv().autoaim then
-		AutoAimButton.Text = "AUTO AIM: ON"
-		AutoAimButton.BackgroundColor3 = Color3.fromRGB(50, 150, 80)
-	else
-		AutoAimButton.Text = "AUTO AIM: OFF"
-		AutoAimButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
-	end
-end)
-
 -- NPC ESP System Button Creation
 local EspButton = Instance.new("TextButton")
 EspButton.Name = "EspButton"
@@ -427,7 +364,7 @@ EspButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 EspButton.TextSize = 14
 EspButton.Font = Enum.Font.SourceSansBold
 EspButton.Text = "NPC ESP: OFF"
-EspButton.LayoutOrder = 4
+EspButton.LayoutOrder = 3
 EspButton.Parent = ContentFrame
 
 local EspCorner = Instance.new("UICorner")
@@ -443,7 +380,7 @@ ColorButton.TextColor3 = Color3.fromRGB(15, 15, 20)
 ColorButton.TextSize = 14
 ColorButton.Font = Enum.Font.SourceSansBold
 ColorButton.Text = "ESP Color: " .. ESP_COLOR_PRESETS[currentColorIndex].Name
-ColorButton.LayoutOrder = 5
+ColorButton.LayoutOrder = 4
 ColorButton.Parent = ContentFrame
 
 local ColorCorner = Instance.new("UICorner")
@@ -452,6 +389,16 @@ ColorCorner.Parent = ColorButton
 
 -- Immutable Highlight Registry: once created for an NPC, it is NEVER replaced
 local espRegistry = {}
+
+local function getOriginPosition()
+	local character = localPlayer.Character
+	local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head"))
+	if root and root:IsA("BasePart") then
+		return root.Position
+	end
+	local cam = Workspace.CurrentCamera
+	return cam and cam.CFrame.Position or Vector3.zero
+end
 
 local function applyChosenColorToAllHighlights()
 	local chosen = getgenv().espcolor
@@ -480,7 +427,6 @@ end)
 local function ensureEspForNpc(npc)
 	if not isNpcModel(npc) then return end
 	if espRegistry[npc] then
-		-- Never replace an existing Highlight; just keep Adornee & Enabled synced
 		local entry = espRegistry[npc]
 		if entry.Highlight and entry.Highlight.Parent then
 			entry.Highlight.Adornee = npc
@@ -506,7 +452,7 @@ local function ensureEspForNpc(npc)
 	local billboard = Instance.new("BillboardGui")
 	billboard.Name = "ESPTag"
 	billboard.Adornee = primaryPart
-	billboard.Size = UDim2.new(0, 200, 0, 30)
+	billboard.Size = UDim2.new(0, 220, 0, 30)
 	billboard.StudsOffset = Vector3.new(0, 3.5, 0)
 	billboard.AlwaysOnTop = true
 	billboard.Enabled = getgenv().npcesp
@@ -524,8 +470,11 @@ local function ensureEspForNpc(npc)
 	infoLabel.Parent = billboard
 
 	espRegistry[npc] = {
+		BaseName = npc.Name:gsub("Enemy", ""):gsub("Unit", ""),
+		Part = primaryPart,
 		Highlight = highlight,
 		Billboard = billboard,
+		Label = infoLabel,
 	}
 end
 
@@ -546,6 +495,36 @@ npcFolder.DescendantAdded:Connect(function(desc)
 				ensureEspForNpc(desc)
 			end
 		end)
+	end
+end)
+
+-- Throttled distance updater (keeps Highlight instances untouched)
+task.spawn(function()
+	while ScreenGui.Parent do
+		if getgenv().npcesp then
+			local origin = getOriginPosition()
+			for npc, entry in pairs(espRegistry) do
+				local active = npc and npc.Parent ~= nil and npc:IsDescendantOf(Workspace)
+				local part = entry.Part and entry.Part.Parent and entry.Part or getTargetPart(npc)
+				entry.Part = part
+
+				if entry.Highlight and entry.Highlight.Parent then
+					entry.Highlight.Adornee = npc
+					entry.Highlight.Enabled = active
+				end
+
+				if entry.Billboard and entry.Billboard.Parent then
+					entry.Billboard.Adornee = part
+					entry.Billboard.Enabled = active and part ~= nil
+				end
+
+				if active and part and entry.Label then
+					local dist = math.round((part.Position - origin).Magnitude)
+					entry.Label.Text = ("%s [%d]"):format(entry.BaseName, dist)
+				end
+			end
+		end
+		task.wait(0.1)
 	end
 end)
 
