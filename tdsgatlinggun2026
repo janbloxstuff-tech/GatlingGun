@@ -5,6 +5,7 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local CollectionService = game:GetService("CollectionService")
+local SoundService = game:GetService("SoundService")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
@@ -15,6 +16,8 @@ getgenv().multiplytimes = 10
 getgenv().norecoil = true
 getgenv().autofire = false
 getgenv().maxtargets = 3
+getgenv().consumablesafe = true -- Prevents extra/desynced Fire calls from bugging consumables
+getgenv().silentmode = false -- Mutes Gatling Gun audio while keeping firing & ESP active
 getgenv().npcesp = false
 getgenv().espcolor = Color3.fromRGB(255, 65, 65) -- User-selected solid color (no rainbow)
 
@@ -23,6 +26,8 @@ getgenv().targetmode = "First" -- "First" | "Strongest"
 getgenv().ignorelead = true
 getgenv().prioritizebosses = true
 getgenv().bosstargetfast = true
+
+local MAX_ACTIVE_HIGHLIGHTS = 28
 
 local ESP_COLOR_PRESETS = {
 	{ Name = "Red", Color = Color3.fromRGB(255, 65, 65) },
@@ -74,21 +79,197 @@ end
 
 -- Hooks into game networking and animators
 local ggchannel = require(ReplicatedStorage.Resources.Universal.NewNetwork).Channel("GatlingGun")
-local gganim = require(ReplicatedStorage.Content.Tower["Gatling Gun"].Animator)
-local camcontroller = require(ReplicatedStorage.Content.Tower["Gatling Gun"].Animator.CameraController)
+local towerFolder = ReplicatedStorage.Content.Tower["Gatling Gun"]
+local gganim = require(towerFolder.Animator)
+local camcontroller = require(towerFolder.Animator.CameraController)
 
-local npcFolder = Workspace:WaitForChild("NPCs")
+-- Dynamic NPC folder reference (survives game restarts / folder replacement)
+local currentNpcFolder = Workspace:FindFirstChild("NPCs") or Workspace:WaitForChild("NPCs")
+local npcAddedConn = nil
+local espRegistry = {}
+
+local function getNpcFolder()
+	if currentNpcFolder and currentNpcFolder.Parent == Workspace then
+		return currentNpcFolder
+	end
+	local found = Workspace:FindFirstChild("NPCs")
+	if found then
+		currentNpcFolder = found
+	end
+	return currentNpcFolder
+end
+
+-- Silent Mode audio controller
+local savedSoundVolumes = {}
+local function isGatlingSound(sound)
+	if not sound or not sound:IsA("Sound") then return false end
+	if sound:IsDescendantOf(towerFolder) then return true end
+	local nameLower = sound.Name:lower()
+	if nameLower:find("gatling", 1, true)
+		or nameLower:find("minigun", 1, true)
+		or nameLower:find("gunfire", 1, true)
+		or nameLower:find("shot", 1, true)
+		or nameLower:find("reload", 1, true)
+		or nameLower:find("muzzle", 1, true)
+	then
+		return true
+	end
+	local char = localPlayer.Character
+	if char and sound:IsDescendantOf(char) then
+		return true
+	end
+	return false
+end
+
+local function silenceContainerSounds(container, mute)
+	if not container then return end
+	for _, desc in ipairs(container:GetDescendants()) do
+		if desc:IsA("Sound") and isGatlingSound(desc) then
+			if mute then
+				if savedSoundVolumes[desc] == nil then
+					savedSoundVolumes[desc] = desc.Volume
+				end
+				desc.Volume = 0
+			else
+				if savedSoundVolumes[desc] ~= nil then
+					desc.Volume = savedSoundVolumes[desc]
+					savedSoundVolumes[desc] = nil
+				end
+			end
+		end
+	end
+end
+
+local function applySilentMode(mute)
+	silenceContainerSounds(towerFolder, mute)
+	silenceContainerSounds(localPlayer.Character, mute)
+	silenceContainerSounds(Workspace, mute)
+	silenceContainerSounds(SoundService, mute)
+end
 
 local function isTeamContainer(inst)
 	return inst.Name == "Red" or inst.Name == "Blue"
 end
 
-local function isNpcModel(model)
+local function textIndicatesFriendly(value)
+	if typeof(value) ~= "string" or value == "" then return false end
+	local lower = value:lower()
+	return lower:find("ally", 1, true) ~= nil
+		or lower:find("allied", 1, true) ~= nil
+		or lower:find("friendly", 1, true) ~= nil
+		or lower:find("defender", 1, true) ~= nil
+		or lower:find("defense", 1, true) ~= nil
+		or lower:find("summon", 1, true) ~= nil
+		or lower:find("player", 1, true) ~= nil
+end
+
+local function isFriendlyNpc(model)
 	if not model or not model:IsA("Model") then return false end
+
+	local myTeamName = localPlayer.Team and localPlayer.Team.Name:lower() or nil
+	local current = model
+	while current and current ~= Workspace do
+		local nameLower = current.Name:lower()
+		if nameLower == "allies"
+			or nameLower == "friendly"
+			or nameLower == "friendlynpcs"
+			or nameLower == "defense"
+			or nameLower == "defenders"
+			or nameLower == "playerunits"
+			or nameLower == "blue"
+		then
+			return true
+		end
+
+		for attrName, attrVal in pairs(current:GetAttributes()) do
+			local keyLower = tostring(attrName):lower()
+			if keyLower == "isally" or keyLower == "isfriendly" or keyLower == "friendly" or keyLower == "ally" then
+				if attrVal == true then return true end
+			elseif keyLower == "ownerid" or keyLower == "userid" or keyLower == "playerid" then
+				if attrVal == localPlayer.UserId then return true end
+			elseif keyLower == "team" or keyLower == "faction" or keyLower == "side" or keyLower == "alignment" then
+				if typeof(attrVal) == "string" then
+					local vLower = attrVal:lower()
+					if textIndicatesFriendly(vLower) or (myTeamName and vLower == myTeamName) then
+						return true
+					end
+				end
+			end
+		end
+
+		for _, tag in ipairs(CollectionService:GetTags(current)) do
+			local t = tostring(tag):lower()
+			if t == "ally" or t == "allied" or t == "friendly" or t == "defender" or t == "summon" then
+				return true
+			end
+		end
+
+		current = current.Parent
+	end
+
+	local ownerVal = model:FindFirstChild("Owner") or model:FindFirstChild("Player") or model:FindFirstChild("Summoner")
+	if ownerVal and ownerVal:IsA("ObjectValue") and ownerVal.Value == localPlayer then
+		return true
+	end
+
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("ValueBase") then
+			local n = desc.Name:lower()
+			if n == "team" or n == "faction" or n == "side" or n == "friendly" or n == "ally" then
+				if desc.Value == true or textIndicatesFriendly(desc.Value) or (myTeamName and tostring(desc.Value):lower() == myTeamName) then
+					return true
+				end
+			end
+		elseif desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			if textIndicatesFriendly(desc.Text) or textIndicatesFriendly(desc:GetAttribute("BaseText")) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function isPlayerTowerModel(model)
+	if not model or not model:IsA("Model") then return false end
+	if model == localPlayer.Character then return true end
+	if isFriendlyNpc(model) then return true end
+
+	local ownerId = model:GetAttribute("OwnerId") or model:GetAttribute("UserId") or model:GetAttribute("PlayerId")
+	if ownerId == localPlayer.UserId then return true end
+
+	local ownerVal = model:FindFirstChild("Owner") or model:FindFirstChild("Player")
+	if ownerVal and ownerVal:IsA("ObjectValue") and ownerVal.Value == localPlayer then
+		return true
+	end
+
+	local nameLower = model.Name:lower()
+	if nameLower:find("tower", 1, true)
+		or nameLower:find("gatling", 1, true)
+		or nameLower:find("turret", 1, true)
+		or nameLower:find(localPlayer.Name:lower(), 1, true)
+	then
+		return true
+	end
+
+	for _, tag in ipairs(CollectionService:GetTags(model)) do
+		local t = tostring(tag):lower()
+		if t:find("tower", 1, true) or t:find("playerunit", 1, true) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function isNpcModel(model)
+	local folder = getNpcFolder()
+	if not folder or not model or not model:IsA("Model") then return false end
 	if isTeamContainer(model) then return false end
-	if not model:IsDescendantOf(npcFolder) then return false end
+	if isPlayerTowerModel(model) or isFriendlyNpc(model) then return false end
+	if not model:IsDescendantOf(folder) then return false end
 	local parent = model.Parent
-	while parent and parent ~= npcFolder do
+	while parent and parent ~= folder do
 		if parent:IsA("Model") and not isTeamContainer(parent) then
 			return false
 		end
@@ -98,16 +279,19 @@ local function isNpcModel(model)
 end
 
 local function getTargetPart(npc)
-	if not npc or not npc:IsA("Model") then return nil end
+	local folder = getNpcFolder()
+	if not folder or not npc or not npc:IsA("Model") or not npc:IsDescendantOf(folder) then return nil end
 	local hitbox = npc:FindFirstChild("Hitbox")
-	if hitbox and hitbox:IsA("BasePart") then return hitbox end
-	if npc.PrimaryPart and npc.PrimaryPart:IsA("BasePart") then return npc.PrimaryPart end
+	if hitbox and hitbox:IsA("BasePart") and hitbox:IsDescendantOf(folder) then return hitbox end
+	if npc.PrimaryPart and npc.PrimaryPart:IsA("BasePart") and npc.PrimaryPart:IsDescendantOf(folder) then
+		return npc.PrimaryPart
+	end
 	local hrp = npc:FindFirstChild("HumanoidRootPart")
-	if hrp and hrp:IsA("BasePart") then return hrp end
+	if hrp and hrp:IsA("BasePart") and hrp:IsDescendantOf(folder) then return hrp end
 	local head = npc:FindFirstChild("Head")
-	if head and head:IsA("BasePart") then return head end
+	if head and head:IsA("BasePart") and head:IsDescendantOf(folder) then return head end
 	for _, desc in ipairs(npc:GetDescendants()) do
-		if desc:IsA("BasePart") then
+		if desc:IsA("BasePart") and desc:IsDescendantOf(folder) then
 			return desc
 		end
 	end
@@ -124,23 +308,58 @@ local function getOriginPosition()
 	return cam and cam.CFrame.Position or Vector3.zero
 end
 
+local function textIndicatesLead(str)
+	if typeof(str) ~= "string" or str == "" then return false end
+	local lower = str:lower()
+	return lower:find("lead", 1, true) ~= nil
+end
+
 local function hasLeadMutation(npc)
-	local nameLower = npc.Name:lower()
-	if nameLower:find("lead", 1, true) then
-		return true
-	end
-	local mutation = npc:GetAttribute("Mutation") or npc:GetAttribute("Mutations") or npc:GetAttribute("Modifier")
-	if typeof(mutation) == "string" and mutation:lower():find("lead", 1, true) then
-		return true
-	end
-	if npc:GetAttribute("Lead") == true or npc:GetAttribute("IsLead") == true then
-		return true
-	end
-	for _, tag in ipairs(CollectionService:GetTags(npc)) do
-		if tostring(tag):lower():find("lead", 1, true) then
+	if not npc then return false end
+
+	local current = npc
+	while current and current ~= Workspace do
+		if textIndicatesLead(current.Name) then
 			return true
 		end
+		for attrName, attrVal in pairs(current:GetAttributes()) do
+			local keyLower = tostring(attrName):lower()
+			if keyLower:find("lead", 1, true)
+				or keyLower:find("mutat", 1, true)
+				or keyLower:find("modif", 1, true)
+				or keyLower:find("immun", 1, true)
+				or keyLower:find("effect", 1, true)
+			then
+				if attrVal == true or textIndicatesLead(attrVal) then
+					return true
+				end
+			end
+		end
+		for _, tag in ipairs(CollectionService:GetTags(current)) do
+			if textIndicatesLead(tostring(tag)) then
+				return true
+			end
+		end
+		current = current.Parent
 	end
+
+	for _, desc in ipairs(npc:GetDescendants()) do
+		if desc:IsA("ValueBase") then
+			local n = desc.Name:lower()
+			if n:find("lead", 1, true) or n:find("mutat", 1, true) or n:find("effect", 1, true) then
+				local v = desc.Value
+				if v == true or textIndicatesLead(v) then
+					return true
+				end
+			end
+		elseif desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			local baseText = desc:GetAttribute("BaseText")
+			if textIndicatesLead(desc.Text) or textIndicatesLead(baseText) then
+				return true
+			end
+		end
+	end
+
 	return false
 end
 
@@ -162,7 +381,7 @@ local function isBossNpc(npc)
 end
 
 local function getNpcHealth(npc)
-	local attrHp = npc:GetAttribute("Health")
+	local attrHp = npc:GetAttribute("Health") or npc:GetAttribute("HP")
 	if typeof(attrHp) == "number" then
 		return attrHp
 	end
@@ -171,6 +390,42 @@ local function getNpcHealth(npc)
 		return humanoid.Health
 	end
 	return 100
+end
+
+local function isNpcAlive(npc)
+	local folder = getNpcFolder()
+	if not folder or not npc or not npc.Parent or not npc:IsDescendantOf(folder) then
+		return false
+	end
+	if isFriendlyNpc(npc) or isPlayerTowerModel(npc) then
+		return false
+	end
+	if npc:GetAttribute("Dead") == true or npc:GetAttribute("IsDead") == true or npc:GetAttribute("Eliminated") == true then
+		return false
+	end
+	for _, tag in ipairs(CollectionService:GetTags(npc)) do
+		local t = tostring(tag):lower()
+		if t == "dead" or t == "eliminated" then
+			return false
+		end
+	end
+	local humanoid = npc:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		if humanoid.Health <= 0 then
+			return false
+		end
+		local ok, state = pcall(function()
+			return humanoid:GetState()
+		end)
+		if ok and state == Enum.HumanoidStateType.Dead then
+			return false
+		end
+	end
+	local attrHp = npc:GetAttribute("Health") or npc:GetAttribute("HP")
+	if typeof(attrHp) == "number" and attrHp <= 0 then
+		return false
+	end
+	return true
 end
 
 local function getNpcSpeed(npc)
@@ -187,69 +442,86 @@ end
 
 local function isValidTarget(npc)
 	if not isNpcModel(npc) then return false end
+	if not isNpcAlive(npc) then return false end
 	if getgenv().ignorelead and hasLeadMutation(npc) then
-		return false
-	end
-	local hp = getNpcHealth(npc)
-	if hp <= 0 then
 		return false
 	end
 	return getTargetPart(npc) ~= nil
 end
 
-local function scoreTarget(npc, part, origin)
-	local hp = getNpcHealth(npc)
-	local speed = getNpcSpeed(npc)
-	local dist = (part.Position - origin).Magnitude
-	local pathDist = npc:GetAttribute("PathDistance")
-	local isBoss = isBossNpc(npc)
+local function getModelKey(model)
+	local ok, id = pcall(function()
+		return model:GetDebugId()
+	end)
+	return ok and tostring(id) or model.Name
+end
 
-	local score = 0
-	if getgenv().targetmode == "Strongest" then
-		score += hp * 100
-		score -= dist * 0.5
+-- Deterministic comparator so Target Mode ("First" vs "Strongest") never shuffles randomly on ties
+local function compareTargets(a, b)
+	local mode = getgenv().targetmode
+
+	if getgenv().prioritizebosses and a.IsBoss ~= b.IsBoss then
+		return a.IsBoss
+	end
+
+	if getgenv().bosstargetfast then
+		local aFast = a.Speed >= 24
+		local bFast = b.Speed >= 24
+		if aFast ~= bFast then
+			return aFast
+		end
+	end
+
+	if mode == "Strongest" then
+		if math.abs(a.Health - b.Health) > 0.01 then
+			return a.Health > b.Health
+		end
+		return a.Dist < b.Dist
 	else
-		-- "First" mode: prefer furthest along path if available, otherwise closest to origin
-		if typeof(pathDist) == "number" then
-			score += pathDist * 10
-		else
-			score -= dist * 2
+		if a.HasPath and b.HasPath then
+			if math.abs(a.PathDist - b.PathDist) > 0.01 then
+				return a.PathDist > b.PathDist
+			end
+			return a.Dist < b.Dist
+		elseif a.HasPath ~= b.HasPath then
+			return a.HasPath
+		end
+		if math.abs(a.Dist - b.Dist) > 0.25 then
+			return a.Dist < b.Dist
 		end
 	end
 
-	if getgenv().prioritizebosses and isBoss then
-		score += 1e7
-		if getgenv().bosstargetfast then
-			-- When boss priority is active, boost fast enemies so they are intercepted alongside bosses
-			score += speed * 5000
-		end
-	elseif getgenv().bosstargetfast and speed >= 24 then
-		score += speed * 2500
-	end
-
-	return score
+	return a.Key < b.Key
 end
 
 local function getRankedAutoFireTargets(limit)
+	local folder = getNpcFolder()
+	if not folder then return {} end
 	local origin = getOriginPosition()
 	local candidates = {}
 
-	for _, desc in ipairs(npcFolder:GetDescendants()) do
+	for _, desc in ipairs(folder:GetDescendants()) do
 		if desc:IsA("Model") and isValidTarget(desc) then
 			local part = getTargetPart(desc)
 			if part then
+				local pathDist = desc:GetAttribute("PathDistance")
+				local hasPath = typeof(pathDist) == "number"
 				table.insert(candidates, {
 					Model = desc,
 					Part = part,
-					Score = scoreTarget(desc, part, origin),
+					Health = getNpcHealth(desc),
+					Speed = getNpcSpeed(desc),
+					Dist = (part.Position - origin).Magnitude,
+					HasPath = hasPath,
+					PathDist = hasPath and pathDist or 0,
+					IsBoss = isBossNpc(desc),
+					Key = getModelKey(desc),
 				})
 			end
 		end
 	end
 
-	table.sort(candidates, function(a, b)
-		return a.Score > b.Score
-	end)
+	table.sort(candidates, compareTargets)
 
 	local selected = {}
 	local count = math.min(limit, #candidates)
@@ -257,6 +529,41 @@ local function getRankedAutoFireTargets(limit)
 		table.insert(selected, candidates[i])
 	end
 	return selected
+end
+
+-- Consumable-safe firing guard
+local lastFireTick = 0
+local lastFpsFireClock = 0
+
+local function canConsumeAndFire(replicator, sourceTag)
+	if not getgenv().consumablesafe then
+		return true
+	end
+	if replicator then
+		if replicator:Get("Reloading") == true then
+			return false
+		end
+		local ammo = replicator:Get("Ammo") or replicator:Get("Charges")
+		if typeof(ammo) == "number" and ammo <= 0 then
+			return false
+		end
+	end
+	local ammoAttr = localPlayer:GetAttribute("Ammo") or localPlayer:GetAttribute("Charges")
+	if typeof(ammoAttr) == "number" and ammoAttr <= 0 then
+		return false
+	end
+
+	local now = os.clock()
+	if sourceTag == "NonFPS" and (now - lastFpsFireClock) < math.max(getgenv().gatlingcooldown * 0.9, 0.06) then
+		return false
+	end
+
+	local minGap = math.max(getgenv().gatlingcooldown * 0.5, 0.025)
+	if (now - lastFireTick) < minGap then
+		return false
+	end
+	lastFireTick = now
+	return true
 end
 
 -- Destroy Old GUI Instance if it exists
@@ -276,33 +583,104 @@ local EspHighlightFolder = Instance.new("Folder")
 EspHighlightFolder.Name = "GatlingEspHighlights"
 EspHighlightFolder.Parent = ScreenGui
 
--- Single persistent highlight for Auto Fire target indicator (never touches ESP highlights)
-local AutoFireHighlight = Instance.new("Highlight")
-AutoFireHighlight.Name = "AutoFireTargetHighlight"
-AutoFireHighlight.FillColor = Color3.fromRGB(255, 195, 45)
-AutoFireHighlight.FillTransparency = 0.25
-AutoFireHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-AutoFireHighlight.OutlineTransparency = 0
-AutoFireHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-AutoFireHighlight.Enabled = false
-AutoFireHighlight.Parent = ScreenGui
+local EspBillboardFolder = Instance.new("Folder")
+EspBillboardFolder.Name = "GatlingEspBillboards"
+EspBillboardFolder.Parent = ScreenGui
 
+-- Multi-target Auto Fire highlight pool (highlights ALL active targets, not just #1)
+local AutoFireHighlightFolder = Instance.new("Folder")
+AutoFireHighlightFolder.Name = "AutoFireTargetHighlights"
+AutoFireHighlightFolder.Parent = ScreenGui
+
+local autoFireHighlightPool = {}
 local activeAutoFireTargets = {}
+
+local function getOrCreateAutoFireHighlight(index)
+	local hl = autoFireHighlightPool[index]
+	if hl and hl.Parent then
+		return hl
+	end
+	hl = Instance.new("Highlight")
+	hl.Name = "AutoFireTargetHighlight_" .. tostring(index)
+	hl.FillTransparency = 0.25
+	hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+	hl.OutlineTransparency = 0
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Enabled = false
+	hl.Parent = AutoFireHighlightFolder
+	autoFireHighlightPool[index] = hl
+	return hl
+end
 
 local function updateAutoFireHighlight(targets)
 	activeAutoFireTargets = targets or {}
-	local primary = activeAutoFireTargets[1]
-	if getgenv().autofire and primary and primary.Model and primary.Model.Parent then
-		AutoFireHighlight.Adornee = primary.Model
-		AutoFireHighlight.Enabled = true
-	else
-		AutoFireHighlight.Adornee = nil
-		AutoFireHighlight.Enabled = false
+	local activeCount = 0
+
+	if getgenv().autofire then
+		for _, entry in ipairs(activeAutoFireTargets) do
+			local model = entry and entry.Model
+			if model
+				and isNpcAlive(model)
+				and not isPlayerTowerModel(model)
+				and not isFriendlyNpc(model)
+				and not (getgenv().ignorelead and hasLeadMutation(model))
+			then
+				activeCount += 1
+				local hl = getOrCreateAutoFireHighlight(activeCount)
+				hl.FillColor = (activeCount == 1) and Color3.fromRGB(255, 195, 45) or Color3.fromRGB(255, 120, 40)
+				hl.OutlineColor = (activeCount == 1) and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(255, 220, 140)
+				hl.Adornee = model
+				hl.Enabled = true
+			end
+		end
+	end
+
+	for i = activeCount + 1, #autoFireHighlightPool do
+		local hl = autoFireHighlightPool[i]
+		if hl and hl.Parent then
+			hl.Adornee = nil
+			hl.Enabled = false
+		end
 	end
 end
 
--- Hook Gatling Gun firing
+-- Single authoritative firing path (avoids duplicate background loop + consumable drain)
+local function dispatchShots(positions, burstCount)
+	if #positions == 0 then return end
+	local syncAttr = Workspace:GetAttribute("Sync")
+	local serverNow = Workspace:GetServerTimeNow()
+	local count = math.max(1, math.round(burstCount))
+	if getgenv().consumablesafe then
+		count = math.min(count, 10)
+	end
+
+	for _, pos in ipairs(positions) do
+		for _ = 1, count do
+			pcall(function()
+				ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
+			end)
+		end
+	end
+end
+
+local function isInFpsMode()
+	local cam = Workspace.CurrentCamera
+	if not cam then return false end
+	if localPlayer.CameraMode == Enum.CameraMode.LockFirstPerson then
+		return true
+	end
+	local head = localPlayer.Character and localPlayer.Character:FindFirstChild("Head")
+	if head and (cam.CFrame.Position - head.Position).Magnitude < 1.5 then
+		return true
+	end
+	return false
+end
+
 gganim._fireGun = function(arg1)
+	if getgenv().silentmode then
+		applySilentMode(true)
+	end
+
 	local canFire = true
 
 	if arg1.Replicator then
@@ -316,6 +694,9 @@ gganim._fireGun = function(arg1)
 
 	if canFire then
 		arg1:_fire(camcontroller.position)
+		if getgenv().silentmode then
+			applySilentMode(true)
+		end
 		if not getgenv().norecoil then
 			local stores = require(ReplicatedStorage.Client.Interfaces.Stores)
 			stores.CrosshairStore.store:dispatch({
@@ -326,51 +707,53 @@ gganim._fireGun = function(arg1)
 		end
 	end
 
-	local syncAttr = Workspace:GetAttribute("Sync")
-	local serverNow = Workspace:GetServerTimeNow()
-
-	if getgenv().autofire then
-		local targets = getRankedAutoFireTargets(getgenv().maxtargets)
-		updateAutoFireHighlight(targets)
-		if #targets > 0 then
-			for _, entry in ipairs(targets) do
-				local pos = entry.Part.Position
-				for _ = 1, getgenv().multiplytimes do
-					ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
+	if canFire and canConsumeAndFire(arg1.Replicator, "FPS") then
+		lastFpsFireClock = os.clock()
+		if getgenv().autofire then
+			local targets = getRankedAutoFireTargets(getgenv().maxtargets)
+			updateAutoFireHighlight(targets)
+			if #targets > 0 then
+				local positions = {}
+				for _, entry in ipairs(targets) do
+					table.insert(positions, entry.Part.Position)
 				end
+				dispatchShots(positions, getgenv().multiplytimes)
+			end
+		else
+			updateAutoFireHighlight(nil)
+			local targetPosition = camcontroller.result and camcontroller.result.Position or camcontroller.position
+			if targetPosition then
+				dispatchShots({ targetPosition }, getgenv().multiplytimes)
 			end
 		end
 	else
 		updateAutoFireHighlight(nil)
-		local targetPosition = camcontroller.result and camcontroller.result.Position or camcontroller.position
-		if targetPosition then
-			for _ = 1, getgenv().multiplytimes do
-				ggchannel:fireServer("Fire", targetPosition, syncAttr, serverNow)
-			end
-		end
 	end
 
 	arg1:Wait(getgenv().gatlingcooldown)
 end
 
--- Continuous Auto Fire runner while enabled
+-- Auto Fire runner for non-FPS / third-person mode + highlight sync + silent mode keepalive
 task.spawn(function()
 	while ScreenGui.Parent do
+		if getgenv().silentmode then
+			applySilentMode(true)
+		end
 		if getgenv().autofire then
 			local targets = getRankedAutoFireTargets(getgenv().maxtargets)
 			updateAutoFireHighlight(targets)
-			local syncAttr = Workspace:GetAttribute("Sync")
-			local serverNow = Workspace:GetServerTimeNow()
-			for _, entry in ipairs(targets) do
-				local pos = entry.Part.Position
-				for _ = 1, math.min(getgenv().multiplytimes, 10) do
-					ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
+
+			if not isInFpsMode() and #targets > 0 and canConsumeAndFire(nil, "NonFPS") then
+				local positions = {}
+				for _, entry in ipairs(targets) do
+					table.insert(positions, entry.Part.Position)
 				end
+				dispatchShots(positions, getgenv().multiplytimes)
 			end
-			task.wait(math.max(getgenv().gatlingcooldown, 0.02))
+			task.wait(math.max(getgenv().gatlingcooldown, 0.05))
 		else
 			updateAutoFireHighlight(nil)
-			task.wait(0.1)
+			task.wait(0.15)
 		end
 	end
 end)
@@ -395,8 +778,8 @@ ToggleButton.Parent = ScreenGui
 -- Main Window
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(0, 290, 0, 360)
-MainFrame.Position = UDim2.new(0.5, -145, 0.4, -180)
+MainFrame.Size = UDim2.new(0, 290, 0, 415)
+MainFrame.Position = UDim2.new(0.5, -145, 0.4, -207)
 MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 MainFrame.BorderSizePixel = 0
 MainFrame.Visible = true
@@ -671,12 +1054,16 @@ createToggleButton(MainPage, "AutoFireButton", "AUTO FIRE", "autofire", 3, funct
 		updateAutoFireHighlight(nil)
 	end
 end)
+createToggleButton(MainPage, "ConsumableSafeButton", "CONSUMABLE SAFE", "consumablesafe", 4)
+createToggleButton(MainPage, "SilentModeButton", "SILENT MODE", "silentmode", 5, function(enabled)
+	applySilentMode(enabled)
+end)
 
 local MultiTargetRow = Instance.new("Frame")
 MultiTargetRow.Name = "MultiTargetRow"
 MultiTargetRow.Size = UDim2.new(1, -6, 0, 36)
 MultiTargetRow.BackgroundTransparency = 1
-MultiTargetRow.LayoutOrder = 4
+MultiTargetRow.LayoutOrder = 6
 MultiTargetRow.Parent = MainPage
 
 local MultiMinus = Instance.new("TextButton")
@@ -739,37 +1126,7 @@ MultiPlus.MouseButton1Click:Connect(function()
 end)
 
 -- VISUAL TAB CONTROLS
-local espRegistry = {}
-
-local function applyChosenColorToAllHighlights()
-	local chosen = getgenv().espcolor
-	for npc, entry in pairs(espRegistry) do
-		local hl = entry.Highlight
-		if hl and hl.Parent then
-			hl.FillColor = chosen
-			hl.OutlineColor = chosen
-			hl.Enabled = getgenv().npcesp and npc.Parent ~= nil
-		end
-		if entry.Billboard then
-			entry.Billboard.Enabled = getgenv().npcesp and npc.Parent ~= nil
-		end
-	end
-end
-
-local function ensureEspForNpc(npc)
-	if not isNpcModel(npc) then return end
-	if espRegistry[npc] then
-		local entry = espRegistry[npc]
-		if entry.Highlight and entry.Highlight.Parent then
-			entry.Highlight.Adornee = npc
-			entry.Highlight.Enabled = getgenv().npcesp
-		end
-		return
-	end
-
-	local primaryPart = getTargetPart(npc)
-	if not primaryPart then return end
-
+local function createEspInstances(npc, primaryPart)
 	local highlight = Instance.new("Highlight")
 	highlight.Name = "ESPHighlight_" .. npc.Name
 	highlight.Adornee = npc
@@ -788,7 +1145,7 @@ local function ensureEspForNpc(npc)
 	billboard.StudsOffset = Vector3.new(0, 3.5, 0)
 	billboard.AlwaysOnTop = true
 	billboard.Enabled = getgenv().npcesp
-	billboard.Parent = ScreenGui
+	billboard.Parent = EspBillboardFolder
 
 	local infoLabel = Instance.new("TextLabel")
 	infoLabel.Size = UDim2.new(1, 0, 1, 0)
@@ -801,37 +1158,113 @@ local function ensureEspForNpc(npc)
 	infoLabel.Text = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
 	infoLabel.Parent = billboard
 
-	espRegistry[npc] = {
-		BaseName = npc.Name:gsub("Enemy", ""):gsub("Unit", ""),
-		Part = primaryPart,
-		Highlight = highlight,
-		Billboard = billboard,
-		Label = infoLabel,
-	}
+	return highlight, billboard, infoLabel
+end
+
+local function clearAllEspEntries()
+	for npc, entry in pairs(espRegistry) do
+		if entry.Highlight then pcall(function() entry.Highlight:Destroy() end) end
+		if entry.Billboard then pcall(function() entry.Billboard:Destroy() end) end
+		espRegistry[npc] = nil
+	end
+end
+
+local function applyChosenColorToAllHighlights()
+	local chosen = getgenv().espcolor
+	for npc, entry in pairs(espRegistry) do
+		local active = isNpcAlive(npc) and not isPlayerTowerModel(npc) and not isFriendlyNpc(npc)
+		local hl = entry.Highlight
+		if hl and hl.Parent then
+			hl.FillColor = chosen
+			hl.OutlineColor = chosen
+			hl.Enabled = getgenv().npcesp and active
+		end
+		if entry.Billboard and entry.Billboard.Parent then
+			entry.Billboard.Enabled = getgenv().npcesp and active
+		end
+	end
+end
+
+local function ensureEspForNpc(npc)
+	if not isNpcModel(npc) or not isNpcAlive(npc) then return end
+	local primaryPart = getTargetPart(npc)
+	if not primaryPart then return end
+
+	local entry = espRegistry[npc]
+	if not entry then
+		local highlight, billboard, infoLabel = createEspInstances(npc, primaryPart)
+		espRegistry[npc] = {
+			BaseName = npc.Name:gsub("Enemy", ""):gsub("Unit", ""),
+			Part = primaryPart,
+			Highlight = highlight,
+			Billboard = billboard,
+			Label = infoLabel,
+		}
+		return
+	end
+
+	if not entry.Highlight or not entry.Highlight.Parent or not entry.Billboard or not entry.Billboard.Parent then
+		local highlight, billboard, infoLabel = createEspInstances(npc, primaryPart)
+		entry.Highlight = highlight
+		entry.Billboard = billboard
+		entry.Label = infoLabel
+	else
+		entry.Highlight.Adornee = npc
+		entry.Highlight.FillColor = getgenv().espcolor
+		entry.Highlight.OutlineColor = getgenv().espcolor
+		entry.Highlight.Enabled = getgenv().npcesp
+		entry.Billboard.Adornee = primaryPart
+		entry.Billboard.Enabled = getgenv().npcesp
+	end
+	entry.Part = primaryPart
 end
 
 local function scanExistingNpcs()
-	for _, desc in ipairs(npcFolder:GetDescendants()) do
-		if desc:IsA("Model") and isNpcModel(desc) then
+	local folder = getNpcFolder()
+	if not folder then return end
+	for _, desc in ipairs(folder:GetDescendants()) do
+		if desc:IsA("Model") and isNpcModel(desc) and isNpcAlive(desc) then
 			ensureEspForNpc(desc)
 		end
 	end
 end
 
-scanExistingNpcs()
+local function bindNpcFolderListener()
+	local folder = getNpcFolder()
+	if not folder then return end
+	if npcAddedConn then
+		npcAddedConn:Disconnect()
+		npcAddedConn = nil
+	end
+	npcAddedConn = folder.DescendantAdded:Connect(function(desc)
+		if desc:IsA("Model") then
+			task.defer(function()
+				if getgenv().npcesp and desc.Parent and isNpcModel(desc) and isNpcAlive(desc) then
+					ensureEspForNpc(desc)
+				end
+			end)
+		end
+	end)
+end
 
-npcFolder.DescendantAdded:Connect(function(desc)
-	if desc:IsA("Model") then
-		task.defer(function()
-			if desc.Parent and isNpcModel(desc) then
-				ensureEspForNpc(desc)
-			end
-		end)
+-- Re-bind automatically if Workspace.NPCs is destroyed & recreated on match restart
+Workspace.ChildAdded:Connect(function(child)
+	if child.Name == "NPCs" then
+		currentNpcFolder = child
+		clearAllEspEntries()
+		bindNpcFolderListener()
+		if getgenv().npcesp then
+			task.defer(scanExistingNpcs)
+		end
 	end
 end)
 
+bindNpcFolderListener()
+scanExistingNpcs()
+
 createToggleButton(VisualPage, "EspButton", "NPC ESP", "npcesp", 1, function(enabled)
 	if enabled then
+		bindNpcFolderListener()
 		scanExistingNpcs()
 	end
 	applyChosenColorToAllHighlights()
@@ -888,33 +1321,75 @@ createToggleButton(TargetingPage, "IgnoreLeadButton", "Ignore Lead Mutation", "i
 createToggleButton(TargetingPage, "PrioritizeBossButton", "Prioritize Bosses", "prioritizebosses", 3)
 createToggleButton(TargetingPage, "BossFastButton", "Boss Target Fast Enemies", "bosstargetfast", 4)
 
--- Throttled distance updater (keeps per-NPC Highlight instances untouched)
+-- Self-healing ESP + distance updater (re-scans & reconnects after game restarts)
 task.spawn(function()
+	local lastObservedFolder = currentNpcFolder
 	while ScreenGui.Parent do
+		local folder = getNpcFolder()
+		if folder ~= lastObservedFolder then
+			lastObservedFolder = folder
+			clearAllEspEntries()
+			bindNpcFolderListener()
+		end
+
 		if getgenv().npcesp then
+			scanExistingNpcs()
 			local origin = getOriginPosition()
+			local ranked = {}
+
 			for npc, entry in pairs(espRegistry) do
-				local active = npc and npc.Parent ~= nil and npc:IsDescendantOf(Workspace)
-				local part = entry.Part and entry.Part.Parent and entry.Part or getTargetPart(npc)
-				entry.Part = part
+				local active = isNpcAlive(npc) and not isPlayerTowerModel(npc) and not isFriendlyNpc(npc)
+				if not active then
+					if entry.Highlight then pcall(function() entry.Highlight:Destroy() end) end
+					if entry.Billboard then pcall(function() entry.Billboard:Destroy() end) end
+					espRegistry[npc] = nil
+				else
+					local part = entry.Part and entry.Part.Parent and entry.Part or getTargetPart(npc)
+					entry.Part = part
+					if part then
+						table.insert(ranked, {
+							Npc = npc,
+							Entry = entry,
+							Part = part,
+							Dist = (part.Position - origin).Magnitude,
+						})
+					end
+				end
+			end
+
+			table.sort(ranked, function(a, b)
+				return a.Dist < b.Dist
+			end)
+
+			for i, item in ipairs(ranked) do
+				local entry = item.Entry
+				local allowHighlight = i <= MAX_ACTIVE_HIGHLIGHTS
+
+				if not entry.Highlight or not entry.Highlight.Parent or not entry.Billboard or not entry.Billboard.Parent then
+					local hl, bb, lbl = createEspInstances(item.Npc, item.Part)
+					entry.Highlight = hl
+					entry.Billboard = bb
+					entry.Label = lbl
+				end
 
 				if entry.Highlight and entry.Highlight.Parent then
-					entry.Highlight.Adornee = npc
-					entry.Highlight.Enabled = active
+					entry.Highlight.Adornee = item.Npc
+					entry.Highlight.FillColor = getgenv().espcolor
+					entry.Highlight.OutlineColor = getgenv().espcolor
+					entry.Highlight.Enabled = allowHighlight
 				end
 
 				if entry.Billboard and entry.Billboard.Parent then
-					entry.Billboard.Adornee = part
-					entry.Billboard.Enabled = active and part ~= nil
+					entry.Billboard.Adornee = item.Part
+					entry.Billboard.Enabled = true
 				end
 
-				if active and part and entry.Label then
-					local dist = math.round((part.Position - origin).Magnitude)
-					entry.Label.Text = ("%s [%d]"):format(entry.BaseName, dist)
+				if entry.Label then
+					entry.Label.Text = ("%s [%d]"):format(entry.BaseName, math.round(item.Dist))
 				end
 			end
 		end
-		task.wait(0.1)
+		task.wait(0.15)
 	end
 end)
 
