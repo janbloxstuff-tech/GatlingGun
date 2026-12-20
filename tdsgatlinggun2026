@@ -4,6 +4,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
+local CollectionService = game:GetService("CollectionService")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
@@ -12,8 +13,16 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 getgenv().gatlingcooldown = 0.05
 getgenv().multiplytimes = 10
 getgenv().norecoil = true
+getgenv().autofire = false
+getgenv().maxtargets = 3
 getgenv().npcesp = false
-getgenv().espcolor = Color3.fromRGB(255, 65, 65)
+getgenv().espcolor = Color3.fromRGB(255, 65, 65) -- User-selected solid color (no rainbow)
+
+-- Targeting State
+getgenv().targetmode = "First" -- "First" | "Strongest"
+getgenv().ignorelead = true
+getgenv().prioritizebosses = true
+getgenv().bosstargetfast = true
 
 local ESP_COLOR_PRESETS = {
 	{ Name = "Red", Color = Color3.fromRGB(255, 65, 65) },
@@ -105,6 +114,194 @@ local function getTargetPart(npc)
 	return nil
 end
 
+local function getOriginPosition()
+	local character = localPlayer.Character
+	local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head"))
+	if root and root:IsA("BasePart") then
+		return root.Position
+	end
+	local cam = Workspace.CurrentCamera
+	return cam and cam.CFrame.Position or Vector3.zero
+end
+
+local function hasLeadMutation(npc)
+	local nameLower = npc.Name:lower()
+	if nameLower:find("lead", 1, true) then
+		return true
+	end
+	local mutation = npc:GetAttribute("Mutation") or npc:GetAttribute("Mutations") or npc:GetAttribute("Modifier")
+	if typeof(mutation) == "string" and mutation:lower():find("lead", 1, true) then
+		return true
+	end
+	if npc:GetAttribute("Lead") == true or npc:GetAttribute("IsLead") == true then
+		return true
+	end
+	for _, tag in ipairs(CollectionService:GetTags(npc)) do
+		if tostring(tag):lower():find("lead", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isBossNpc(npc)
+	local nameLower = npc.Name:lower()
+	if nameLower:find("boss", 1, true) or nameLower:find("tank", 1, true) or nameLower:find("mega", 1, true) then
+		return true
+	end
+	if npc:GetAttribute("IsBoss") == true or npc:GetAttribute("Boss") == true then
+		return true
+	end
+	for _, tag in ipairs(CollectionService:GetTags(npc)) do
+		local t = tostring(tag):lower()
+		if t:find("boss", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function getNpcHealth(npc)
+	local attrHp = npc:GetAttribute("Health")
+	if typeof(attrHp) == "number" then
+		return attrHp
+	end
+	local humanoid = npc:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		return humanoid.Health
+	end
+	return 100
+end
+
+local function getNpcSpeed(npc)
+	local attrSpeed = npc:GetAttribute("Speed") or npc:GetAttribute("WalkSpeed")
+	if typeof(attrSpeed) == "number" then
+		return attrSpeed
+	end
+	local humanoid = npc:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		return humanoid.WalkSpeed
+	end
+	return 0
+end
+
+local function isValidTarget(npc)
+	if not isNpcModel(npc) then return false end
+	if getgenv().ignorelead and hasLeadMutation(npc) then
+		return false
+	end
+	local hp = getNpcHealth(npc)
+	if hp <= 0 then
+		return false
+	end
+	return getTargetPart(npc) ~= nil
+end
+
+local function scoreTarget(npc, part, origin)
+	local hp = getNpcHealth(npc)
+	local speed = getNpcSpeed(npc)
+	local dist = (part.Position - origin).Magnitude
+	local pathDist = npc:GetAttribute("PathDistance")
+	local isBoss = isBossNpc(npc)
+
+	local score = 0
+	if getgenv().targetmode == "Strongest" then
+		score += hp * 100
+		score -= dist * 0.5
+	else
+		-- "First" mode: prefer furthest along path if available, otherwise closest to origin
+		if typeof(pathDist) == "number" then
+			score += pathDist * 10
+		else
+			score -= dist * 2
+		end
+	end
+
+	if getgenv().prioritizebosses and isBoss then
+		score += 1e7
+		if getgenv().bosstargetfast then
+			-- When boss priority is active, boost fast enemies so they are intercepted alongside bosses
+			score += speed * 5000
+		end
+	elseif getgenv().bosstargetfast and speed >= 24 then
+		score += speed * 2500
+	end
+
+	return score
+end
+
+local function getRankedAutoFireTargets(limit)
+	local origin = getOriginPosition()
+	local candidates = {}
+
+	for _, desc in ipairs(npcFolder:GetDescendants()) do
+		if desc:IsA("Model") and isValidTarget(desc) then
+			local part = getTargetPart(desc)
+			if part then
+				table.insert(candidates, {
+					Model = desc,
+					Part = part,
+					Score = scoreTarget(desc, part, origin),
+				})
+			end
+		end
+	end
+
+	table.sort(candidates, function(a, b)
+		return a.Score > b.Score
+	end)
+
+	local selected = {}
+	local count = math.min(limit, #candidates)
+	for i = 1, count do
+		table.insert(selected, candidates[i])
+	end
+	return selected
+end
+
+-- Destroy Old GUI Instance if it exists
+if playerGui:FindFirstChild("GatlingModGui") then
+	playerGui.GatlingModGui:Destroy()
+end
+
+-- UI Creation Elements
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "GatlingModGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 999999999
+ScreenGui.Parent = playerGui
+
+local EspHighlightFolder = Instance.new("Folder")
+EspHighlightFolder.Name = "GatlingEspHighlights"
+EspHighlightFolder.Parent = ScreenGui
+
+-- Single persistent highlight for Auto Fire target indicator (never touches ESP highlights)
+local AutoFireHighlight = Instance.new("Highlight")
+AutoFireHighlight.Name = "AutoFireTargetHighlight"
+AutoFireHighlight.FillColor = Color3.fromRGB(255, 195, 45)
+AutoFireHighlight.FillTransparency = 0.25
+AutoFireHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+AutoFireHighlight.OutlineTransparency = 0
+AutoFireHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+AutoFireHighlight.Enabled = false
+AutoFireHighlight.Parent = ScreenGui
+
+local activeAutoFireTargets = {}
+
+local function updateAutoFireHighlight(targets)
+	activeAutoFireTargets = targets or {}
+	local primary = activeAutoFireTargets[1]
+	if getgenv().autofire and primary and primary.Model and primary.Model.Parent then
+		AutoFireHighlight.Adornee = primary.Model
+		AutoFireHighlight.Enabled = true
+	else
+		AutoFireHighlight.Adornee = nil
+		AutoFireHighlight.Enabled = false
+	end
+end
+
+-- Hook Gatling Gun firing
 gganim._fireGun = function(arg1)
 	local canFire = true
 
@@ -129,33 +326,56 @@ gganim._fireGun = function(arg1)
 		end
 	end
 
-	local targetPosition = camcontroller.result and camcontroller.result.Position or camcontroller.position
-	if targetPosition then
-		for _ = 1, getgenv().multiplytimes do
-			ggchannel:fireServer("Fire", targetPosition, Workspace:GetAttribute("Sync"), Workspace:GetServerTimeNow())
+	local syncAttr = Workspace:GetAttribute("Sync")
+	local serverNow = Workspace:GetServerTimeNow()
+
+	if getgenv().autofire then
+		local targets = getRankedAutoFireTargets(getgenv().maxtargets)
+		updateAutoFireHighlight(targets)
+		if #targets > 0 then
+			for _, entry in ipairs(targets) do
+				local pos = entry.Part.Position
+				for _ = 1, getgenv().multiplytimes do
+					ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
+				end
+			end
+		end
+	else
+		updateAutoFireHighlight(nil)
+		local targetPosition = camcontroller.result and camcontroller.result.Position or camcontroller.position
+		if targetPosition then
+			for _ = 1, getgenv().multiplytimes do
+				ggchannel:fireServer("Fire", targetPosition, syncAttr, serverNow)
+			end
 		end
 	end
 
 	arg1:Wait(getgenv().gatlingcooldown)
 end
 
--- Destroy Old GUI Instance if it exists
-if playerGui:FindFirstChild("GatlingModGui") then
-	playerGui.GatlingModGui:Destroy()
-end
+-- Continuous Auto Fire runner while enabled
+task.spawn(function()
+	while ScreenGui.Parent do
+		if getgenv().autofire then
+			local targets = getRankedAutoFireTargets(getgenv().maxtargets)
+			updateAutoFireHighlight(targets)
+			local syncAttr = Workspace:GetAttribute("Sync")
+			local serverNow = Workspace:GetServerTimeNow()
+			for _, entry in ipairs(targets) do
+				local pos = entry.Part.Position
+				for _ = 1, math.min(getgenv().multiplytimes, 10) do
+					ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
+				end
+			end
+			task.wait(math.max(getgenv().gatlingcooldown, 0.02))
+		else
+			updateAutoFireHighlight(nil)
+			task.wait(0.1)
+		end
+	end
+end)
 
--- UI Creation Elements
-local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "GatlingModGui"
-ScreenGui.ResetOnSpawn = false
-ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-ScreenGui.DisplayOrder = 999999999
-ScreenGui.Parent = playerGui
-
-local EspHighlightFolder = Instance.new("Folder")
-EspHighlightFolder.Name = "GatlingEspHighlights"
-EspHighlightFolder.Parent = ScreenGui
-
+-- Toggle Menu Button
 local ToggleButton = Instance.new("TextButton")
 ToggleButton.Name = "ToggleButton"
 ToggleButton.Size = UDim2.new(0, 100, 0, 35)
@@ -172,13 +392,15 @@ ToggleCorner.CornerRadius = UDim.new(0, 6)
 ToggleCorner.Parent = ToggleButton
 ToggleButton.Parent = ScreenGui
 
+-- Main Window
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(0, 274, 0, 296)
-MainFrame.Position = UDim2.new(0.5, -137, 0.4, -148)
+MainFrame.Size = UDim2.new(0, 290, 0, 360)
+MainFrame.Position = UDim2.new(0.5, -145, 0.4, -180)
 MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 MainFrame.BorderSizePixel = 0
 MainFrame.Visible = true
+MainFrame.Parent = ScreenGui
 
 local MainCorner = Instance.new("UICorner")
 MainCorner.CornerRadius = UDim.new(0, 8)
@@ -186,7 +408,7 @@ MainCorner.Parent = MainFrame
 
 local TitleLabel = Instance.new("TextButton")
 TitleLabel.Name = "TitleLabel"
-TitleLabel.Size = UDim2.new(1, 0, 0, 35)
+TitleLabel.Size = UDim2.new(1, 0, 0, 34)
 TitleLabel.Position = UDim2.new(0, 0, 0, 0)
 TitleLabel.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
 TitleLabel.BorderSizePixel = 0
@@ -201,24 +423,80 @@ local TitleCorner = Instance.new("UICorner")
 TitleCorner.CornerRadius = UDim.new(0, 8)
 TitleCorner.Parent = TitleLabel
 
-local ContentFrame = Instance.new("Frame")
-ContentFrame.Name = "ContentFrame"
-ContentFrame.Size = UDim2.new(1, 0, 1, -35)
-ContentFrame.Position = UDim2.new(0, 0, 0, 35)
-ContentFrame.BackgroundTransparency = 1
-ContentFrame.Parent = MainFrame
+-- Tab Bar: Main | Visual | Targeting
+local TabBar = Instance.new("Frame")
+TabBar.Name = "TabBar"
+TabBar.Size = UDim2.new(1, -16, 0, 30)
+TabBar.Position = UDim2.new(0, 8, 0, 40)
+TabBar.BackgroundTransparency = 1
+TabBar.Parent = MainFrame
 
-local UIListLayout = Instance.new("UIListLayout")
-UIListLayout.Padding = UDim.new(0, 8)
-UIListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
-UIListLayout.Parent = ContentFrame
+local TabLayout = Instance.new("UIListLayout")
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 6)
+TabLayout.Parent = TabBar
 
-local FramePadding = Instance.new("UIPadding")
-FramePadding.PaddingTop = UDim.new(0, 10)
-FramePadding.Parent = ContentFrame
+local pages = {}
+local tabButtons = {}
 
-MainFrame.Parent = ScreenGui
+local function createTabPage(name, order)
+	local btn = Instance.new("TextButton")
+	btn.Name = name .. "Tab"
+	btn.Size = UDim2.new(1 / 3, -4, 1, 0)
+	btn.LayoutOrder = order
+	btn.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	btn.TextColor3 = Color3.fromRGB(220, 220, 225)
+	btn.TextSize = 13
+	btn.Font = Enum.Font.SourceSansBold
+	btn.Text = name
+	btn.BorderSizePixel = 0
+	btn.Parent = TabBar
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 5)
+	corner.Parent = btn
+
+	local page = Instance.new("ScrollingFrame")
+	page.Name = name .. "Page"
+	page.Size = UDim2.new(1, -16, 1, -82)
+	page.Position = UDim2.new(0, 8, 0, 76)
+	page.BackgroundTransparency = 1
+	page.ScrollBarThickness = 4
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.Visible = false
+	page.Parent = MainFrame
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 8)
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = page
+
+	pages[name] = page
+	tabButtons[name] = btn
+	return page
+end
+
+local MainPage = createTabPage("Main", 1)
+local VisualPage = createTabPage("Visual", 2)
+local TargetingPage = createTabPage("Targeting", 3)
+
+local function selectTab(name)
+	for tabName, page in pairs(pages) do
+		local active = (tabName == name)
+		page.Visible = active
+		tabButtons[tabName].BackgroundColor3 = active and Color3.fromRGB(65, 120, 200) or Color3.fromRGB(40, 40, 48)
+	end
+end
+
+for tabName, btn in pairs(tabButtons) do
+	btn.MouseButton1Click:Connect(function()
+		selectTab(tabName)
+	end)
+end
+
+selectTab("Main")
 
 local function roundValue(val, isDecimal)
 	if not isDecimal then
@@ -227,10 +505,10 @@ local function roundValue(val, isDecimal)
 	return math.round(val * 100) / 100
 end
 
-local function createSliderRow(name, labelText, globalVar, minVal, maxVal, stepVal, isDecimal, layoutOrder)
+local function createSliderRow(parent, name, labelText, globalVar, minVal, maxVal, stepVal, isDecimal, layoutOrder)
 	local Row = Instance.new("Frame")
 	Row.Name = name
-	Row.Size = UDim2.new(0, 248, 0, 52)
+	Row.Size = UDim2.new(1, -6, 0, 52)
 	Row.BackgroundTransparency = 1
 	Row.LayoutOrder = layoutOrder
 
@@ -349,56 +627,119 @@ local function createSliderRow(name, labelText, globalVar, minVal, maxVal, stepV
 		end
 	end)
 
-	Row.Parent = ContentFrame
+	Row.Parent = parent
 end
 
-createSliderRow("CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, 0.01, true, 1)
-createSliderRow("MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, 1, false, 2)
+local function createToggleButton(parent, name, labelPrefix, globalVar, layoutOrder, onChanged)
+	local btn = Instance.new("TextButton")
+	btn.Name = name
+	btn.Size = UDim2.new(1, -6, 0, 35)
+	btn.LayoutOrder = layoutOrder
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.TextSize = 14
+	btn.Font = Enum.Font.SourceSansBold
+	btn.BorderSizePixel = 0
+	btn.Parent = parent
 
--- NPC ESP System Button Creation
-local EspButton = Instance.new("TextButton")
-EspButton.Name = "EspButton"
-EspButton.Size = UDim2.new(0, 248, 0, 35)
-EspButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
-EspButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-EspButton.TextSize = 14
-EspButton.Font = Enum.Font.SourceSansBold
-EspButton.Text = "NPC ESP: OFF"
-EspButton.LayoutOrder = 3
-EspButton.Parent = ContentFrame
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = btn
 
-local EspCorner = Instance.new("UICorner")
-EspCorner.CornerRadius = UDim.new(0, 6)
-EspCorner.Parent = EspButton
-
--- Color Picker Row (cycles solid presets, never rainbow)
-local ColorButton = Instance.new("TextButton")
-ColorButton.Name = "ColorButton"
-ColorButton.Size = UDim2.new(0, 248, 0, 35)
-ColorButton.BackgroundColor3 = ESP_COLOR_PRESETS[currentColorIndex].Color
-ColorButton.TextColor3 = Color3.fromRGB(15, 15, 20)
-ColorButton.TextSize = 14
-ColorButton.Font = Enum.Font.SourceSansBold
-ColorButton.Text = "ESP Color: " .. ESP_COLOR_PRESETS[currentColorIndex].Name
-ColorButton.LayoutOrder = 4
-ColorButton.Parent = ContentFrame
-
-local ColorCorner = Instance.new("UICorner")
-ColorCorner.CornerRadius = UDim.new(0, 6)
-ColorCorner.Parent = ColorButton
-
--- Immutable Highlight Registry: once created for an NPC, it is NEVER replaced
-local espRegistry = {}
-
-local function getOriginPosition()
-	local character = localPlayer.Character
-	local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head"))
-	if root and root:IsA("BasePart") then
-		return root.Position
+	local function refresh()
+		local state = getgenv()[globalVar] == true
+		btn.Text = labelPrefix .. (state and ": ON" or ": OFF")
+		btn.BackgroundColor3 = state and Color3.fromRGB(50, 150, 80) or Color3.fromRGB(180, 50, 50)
 	end
-	local cam = Workspace.CurrentCamera
-	return cam and cam.CFrame.Position or Vector3.zero
+
+	refresh()
+	btn.MouseButton1Click:Connect(function()
+		getgenv()[globalVar] = not getgenv()[globalVar]
+		refresh()
+		if onChanged then
+			onChanged(getgenv()[globalVar])
+		end
+	end)
+
+	return btn
 end
+
+-- MAIN TAB CONTROLS
+createSliderRow(MainPage, "CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, 0.01, true, 1)
+createSliderRow(MainPage, "MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, 1, false, 2)
+createToggleButton(MainPage, "AutoFireButton", "AUTO FIRE", "autofire", 3, function(enabled)
+	if not enabled then
+		updateAutoFireHighlight(nil)
+	end
+end)
+
+local MultiTargetRow = Instance.new("Frame")
+MultiTargetRow.Name = "MultiTargetRow"
+MultiTargetRow.Size = UDim2.new(1, -6, 0, 36)
+MultiTargetRow.BackgroundTransparency = 1
+MultiTargetRow.LayoutOrder = 4
+MultiTargetRow.Parent = MainPage
+
+local MultiMinus = Instance.new("TextButton")
+MultiMinus.Size = UDim2.new(0, 34, 1, 0)
+MultiMinus.Position = UDim2.new(0, 0, 0, 0)
+MultiMinus.BackgroundColor3 = Color3.fromRGB(50, 50, 58)
+MultiMinus.TextColor3 = Color3.fromRGB(255, 255, 255)
+MultiMinus.TextSize = 18
+MultiMinus.Font = Enum.Font.SourceSansBold
+MultiMinus.Text = "-"
+MultiMinus.BorderSizePixel = 0
+MultiMinus.Parent = MultiTargetRow
+
+local MultiMinusCorner = Instance.new("UICorner")
+MultiMinusCorner.CornerRadius = UDim.new(0, 6)
+MultiMinusCorner.Parent = MultiMinus
+
+local MultiLabel = Instance.new("TextLabel")
+MultiLabel.Size = UDim2.new(1, -76, 1, 0)
+MultiLabel.Position = UDim2.new(0, 38, 0, 0)
+MultiLabel.BackgroundColor3 = Color3.fromRGB(36, 36, 44)
+MultiLabel.TextColor3 = Color3.fromRGB(235, 235, 240)
+MultiLabel.TextSize = 13
+MultiLabel.Font = Enum.Font.SourceSansBold
+MultiLabel.Text = "Multi Targets: " .. tostring(getgenv().maxtargets)
+MultiLabel.BorderSizePixel = 0
+MultiLabel.Parent = MultiTargetRow
+
+local MultiLabelCorner = Instance.new("UICorner")
+MultiLabelCorner.CornerRadius = UDim.new(0, 6)
+MultiLabelCorner.Parent = MultiLabel
+
+local MultiPlus = Instance.new("TextButton")
+MultiPlus.Size = UDim2.new(0, 34, 1, 0)
+MultiPlus.Position = UDim2.new(1, -34, 0, 0)
+MultiPlus.BackgroundColor3 = Color3.fromRGB(50, 50, 58)
+MultiPlus.TextColor3 = Color3.fromRGB(255, 255, 255)
+MultiPlus.TextSize = 18
+MultiPlus.Font = Enum.Font.SourceSansBold
+MultiPlus.Text = "+"
+MultiPlus.BorderSizePixel = 0
+MultiPlus.Parent = MultiTargetRow
+
+local MultiPlusCorner = Instance.new("UICorner")
+MultiPlusCorner.CornerRadius = UDim.new(0, 6)
+MultiPlusCorner.Parent = MultiPlus
+
+local function setMaxTargets(val)
+	local clamped = math.clamp(math.round(val), 1, 15)
+	getgenv().maxtargets = clamped
+	MultiLabel.Text = "Multi Targets: " .. tostring(clamped)
+end
+
+MultiMinus.MouseButton1Click:Connect(function()
+	setMaxTargets(getgenv().maxtargets - 1)
+end)
+
+MultiPlus.MouseButton1Click:Connect(function()
+	setMaxTargets(getgenv().maxtargets + 1)
+end)
+
+-- VISUAL TAB CONTROLS
+local espRegistry = {}
 
 local function applyChosenColorToAllHighlights()
 	local chosen = getgenv().espcolor
@@ -414,15 +755,6 @@ local function applyChosenColorToAllHighlights()
 		end
 	end
 end
-
-ColorButton.MouseButton1Click:Connect(function()
-	currentColorIndex = (currentColorIndex % #ESP_COLOR_PRESETS) + 1
-	local preset = ESP_COLOR_PRESETS[currentColorIndex]
-	getgenv().espcolor = preset.Color
-	ColorButton.BackgroundColor3 = preset.Color
-	ColorButton.Text = "ESP Color: " .. preset.Name
-	applyChosenColorToAllHighlights()
-end)
 
 local function ensureEspForNpc(npc)
 	if not isNpcModel(npc) then return end
@@ -498,7 +830,65 @@ npcFolder.DescendantAdded:Connect(function(desc)
 	end
 end)
 
--- Throttled distance updater (keeps Highlight instances untouched)
+createToggleButton(VisualPage, "EspButton", "NPC ESP", "npcesp", 1, function(enabled)
+	if enabled then
+		scanExistingNpcs()
+	end
+	applyChosenColorToAllHighlights()
+end)
+
+local ColorButton = Instance.new("TextButton")
+ColorButton.Name = "ColorButton"
+ColorButton.Size = UDim2.new(1, -6, 0, 35)
+ColorButton.LayoutOrder = 2
+ColorButton.BackgroundColor3 = ESP_COLOR_PRESETS[currentColorIndex].Color
+ColorButton.TextColor3 = Color3.fromRGB(15, 15, 20)
+ColorButton.TextSize = 14
+ColorButton.Font = Enum.Font.SourceSansBold
+ColorButton.Text = "ESP Color: " .. ESP_COLOR_PRESETS[currentColorIndex].Name
+ColorButton.BorderSizePixel = 0
+ColorButton.Parent = VisualPage
+
+local ColorCorner = Instance.new("UICorner")
+ColorCorner.CornerRadius = UDim.new(0, 6)
+ColorCorner.Parent = ColorButton
+
+ColorButton.MouseButton1Click:Connect(function()
+	currentColorIndex = (currentColorIndex % #ESP_COLOR_PRESETS) + 1
+	local preset = ESP_COLOR_PRESETS[currentColorIndex]
+	getgenv().espcolor = preset.Color
+	ColorButton.BackgroundColor3 = preset.Color
+	ColorButton.Text = "ESP Color: " .. preset.Name
+	applyChosenColorToAllHighlights()
+end)
+
+-- TARGETING TAB CONTROLS
+local TargetModeButton = Instance.new("TextButton")
+TargetModeButton.Name = "TargetModeButton"
+TargetModeButton.Size = UDim2.new(1, -6, 0, 35)
+TargetModeButton.LayoutOrder = 1
+TargetModeButton.BackgroundColor3 = Color3.fromRGB(55, 85, 145)
+TargetModeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+TargetModeButton.TextSize = 14
+TargetModeButton.Font = Enum.Font.SourceSansBold
+TargetModeButton.Text = "Target Mode: " .. tostring(getgenv().targetmode)
+TargetModeButton.BorderSizePixel = 0
+TargetModeButton.Parent = TargetingPage
+
+local TargetModeCorner = Instance.new("UICorner")
+TargetModeCorner.CornerRadius = UDim.new(0, 6)
+TargetModeCorner.Parent = TargetModeButton
+
+TargetModeButton.MouseButton1Click:Connect(function()
+	getgenv().targetmode = (getgenv().targetmode == "First") and "Strongest" or "First"
+	TargetModeButton.Text = "Target Mode: " .. getgenv().targetmode
+end)
+
+createToggleButton(TargetingPage, "IgnoreLeadButton", "Ignore Lead Mutation", "ignorelead", 2)
+createToggleButton(TargetingPage, "PrioritizeBossButton", "Prioritize Bosses", "prioritizebosses", 3)
+createToggleButton(TargetingPage, "BossFastButton", "Boss Target Fast Enemies", "bosstargetfast", 4)
+
+-- Throttled distance updater (keeps per-NPC Highlight instances untouched)
 task.spawn(function()
 	while ScreenGui.Parent do
 		if getgenv().npcesp then
@@ -526,19 +916,6 @@ task.spawn(function()
 		end
 		task.wait(0.1)
 	end
-end)
-
-EspButton.MouseButton1Click:Connect(function()
-	getgenv().npcesp = not getgenv().npcesp
-	if getgenv().npcesp then
-		EspButton.Text = "NPC ESP: ON"
-		EspButton.BackgroundColor3 = Color3.fromRGB(50, 150, 80)
-		scanExistingNpcs()
-	else
-		EspButton.Text = "NPC ESP: OFF"
-		EspButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
-	end
-	applyChosenColorToAllHighlights()
 end)
 
 ToggleButton.MouseButton1Click:Connect(function()
