@@ -10,19 +10,16 @@ local SoundService = game:GetService("SoundService")
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
--- Setup Core Framework & State Management
 getgenv().gatlingcooldown = 0.05
 getgenv().multiplytimes = 10
 getgenv().norecoil = true
 getgenv().autofire = false
 getgenv().maxtargets = 3
-getgenv().consumablesafe = true -- Prevents extra/desynced Fire calls from bugging consumables
-getgenv().silentmode = false -- Mutes Gatling Gun audio while keeping firing & ESP active
+getgenv().silentmode = false
 getgenv().npcesp = false
-getgenv().espcolor = Color3.fromRGB(255, 65, 65) -- User-selected solid color (no rainbow)
+getgenv().espcolor = Color3.fromRGB(255, 65, 65)
 
--- Targeting State
-getgenv().targetmode = "First" -- "First" | "Strongest"
+getgenv().targetmode = "First"
 getgenv().ignorelead = true
 getgenv().prioritizebosses = true
 getgenv().bosstargetfast = true
@@ -42,48 +39,15 @@ local ESP_COLOR_PRESETS = {
 }
 local currentColorIndex = 1
 
--- Clean up any leftover auto-aim binding from prior executions
 pcall(function()
 	RunService:UnbindFromRenderStep("GatlingAutoAimAssist")
 end)
 
--- RemoteEvent intercept hooks (guarded so re-running never stacks hooks or alters ESP)
-local remoteEvent = ReplicatedStorage:FindFirstChild("RemoteEvent")
-if remoteEvent and not getgenv().gatlingHooksInstalled and typeof(hookmetamethod) == "function" and typeof(hookfunction) == "function" then
-	getgenv().gatlingHooksInstalled = true
-
-	local mtHook
-	mtHook = hookmetamethod(game, "__namecall", function(...)
-		local self = ...
-		if rawequal(self, remoteEvent) and getnamecallmethod() == "FireServer" then
-			local args = table.pack(...)
-			local result = table.pack(mtHook(self, table.unpack(args, 1, args.n)))
-			print(("Intercepted (__namecall) %s:FireServer()"):format(remoteEvent.Name), select(2, ...))
-			return table.unpack(result, 1, result.n)
-		end
-		return mtHook(...)
-	end)
-
-	local oldFireServer
-	oldFireServer = hookfunction(remoteEvent.FireServer, function(...)
-		local self = ...
-		if rawequal(self, remoteEvent) then
-			local args = table.pack(...)
-			local result = table.pack(oldFireServer(table.unpack(args, 1, args.n)))
-			print(("Intercepted (__index) %s:FireServer()"):format(remoteEvent.Name), select(2, ...))
-			return table.unpack(result, 1, result.n)
-		end
-		return oldFireServer(...)
-	end)
-end
-
--- Hooks into game networking and animators
 local ggchannel = require(ReplicatedStorage.Resources.Universal.NewNetwork).Channel("GatlingGun")
 local towerFolder = ReplicatedStorage.Content.Tower["Gatling Gun"]
 local gganim = require(towerFolder.Animator)
 local camcontroller = require(towerFolder.Animator.CameraController)
 
--- Dynamic NPC folder reference (survives game restarts / folder replacement)
 local currentNpcFolder = Workspace:FindFirstChild("NPCs") or Workspace:WaitForChild("NPCs")
 local npcAddedConn = nil
 local espRegistry = {}
@@ -99,7 +63,6 @@ local function getNpcFolder()
 	return currentNpcFolder
 end
 
--- Silent Mode audio controller
 local savedSoundVolumes = {}
 local function isGatlingSound(sound)
 	if not sound or not sound:IsA("Sound") then return false end
@@ -277,7 +240,6 @@ local function isNpcModel(model)
 	end
 	return true
 end
-
 local function getTargetPart(npc)
 	local folder = getNpcFolder()
 	if not folder or not npc or not npc:IsA("Model") or not npc:IsDescendantOf(folder) then return nil end
@@ -456,7 +418,6 @@ local function getModelKey(model)
 	return ok and tostring(id) or model.Name
 end
 
--- Deterministic comparator so Target Mode ("First" vs "Strongest") never shuffles randomly on ties
 local function compareTargets(a, b)
 	local mode = getgenv().targetmode
 
@@ -531,47 +492,10 @@ local function getRankedAutoFireTargets(limit)
 	return selected
 end
 
--- Consumable-safe firing guard
-local lastFireTick = 0
-local lastFpsFireClock = 0
-
-local function canConsumeAndFire(replicator, sourceTag)
-	if not getgenv().consumablesafe then
-		return true
-	end
-	if replicator then
-		if replicator:Get("Reloading") == true then
-			return false
-		end
-		local ammo = replicator:Get("Ammo") or replicator:Get("Charges")
-		if typeof(ammo) == "number" and ammo <= 0 then
-			return false
-		end
-	end
-	local ammoAttr = localPlayer:GetAttribute("Ammo") or localPlayer:GetAttribute("Charges")
-	if typeof(ammoAttr) == "number" and ammoAttr <= 0 then
-		return false
-	end
-
-	local now = os.clock()
-	if sourceTag == "NonFPS" and (now - lastFpsFireClock) < math.max(getgenv().gatlingcooldown * 0.9, 0.06) then
-		return false
-	end
-
-	local minGap = math.max(getgenv().gatlingcooldown * 0.5, 0.025)
-	if (now - lastFireTick) < minGap then
-		return false
-	end
-	lastFireTick = now
-	return true
-end
-
--- Destroy Old GUI Instance if it exists
 if playerGui:FindFirstChild("GatlingModGui") then
 	playerGui.GatlingModGui:Destroy()
 end
 
--- UI Creation Elements
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "GatlingModGui"
 ScreenGui.ResetOnSpawn = false
@@ -587,7 +511,6 @@ local EspBillboardFolder = Instance.new("Folder")
 EspBillboardFolder.Name = "GatlingEspBillboards"
 EspBillboardFolder.Parent = ScreenGui
 
--- Multi-target Auto Fire highlight pool (highlights ALL active targets, not just #1)
 local AutoFireHighlightFolder = Instance.new("Folder")
 AutoFireHighlightFolder.Name = "AutoFireTargetHighlights"
 AutoFireHighlightFolder.Parent = ScreenGui
@@ -644,15 +567,11 @@ local function updateAutoFireHighlight(targets)
 	end
 end
 
--- Single authoritative firing path (avoids duplicate background loop + consumable drain)
 local function dispatchShots(positions, burstCount)
 	if #positions == 0 then return end
 	local syncAttr = Workspace:GetAttribute("Sync")
 	local serverNow = Workspace:GetServerTimeNow()
 	local count = math.max(1, math.round(burstCount))
-	if getgenv().consumablesafe then
-		count = math.min(count, 10)
-	end
 
 	for _, pos in ipairs(positions) do
 		for _ = 1, count do
@@ -675,6 +594,8 @@ local function isInFpsMode()
 	end
 	return false
 end
+
+local lastFpsFireClock = 0
 
 gganim._fireGun = function(arg1)
 	if getgenv().silentmode then
@@ -705,9 +626,7 @@ gganim._fireGun = function(arg1)
 			})
 			camcontroller.recoil(arg1.Stats.Attributes.Recoil or 0.03)
 		end
-	end
 
-	if canFire and canConsumeAndFire(arg1.Replicator, "FPS") then
 		lastFpsFireClock = os.clock()
 		if getgenv().autofire then
 			local targets = getRankedAutoFireTargets(getgenv().maxtargets)
@@ -733,7 +652,6 @@ gganim._fireGun = function(arg1)
 	arg1:Wait(getgenv().gatlingcooldown)
 end
 
--- Auto Fire runner for non-FPS / third-person mode + highlight sync + silent mode keepalive
 task.spawn(function()
 	while ScreenGui.Parent do
 		if getgenv().silentmode then
@@ -743,7 +661,8 @@ task.spawn(function()
 			local targets = getRankedAutoFireTargets(getgenv().maxtargets)
 			updateAutoFireHighlight(targets)
 
-			if not isInFpsMode() and #targets > 0 and canConsumeAndFire(nil, "NonFPS") then
+			local now = os.clock()
+			if not isInFpsMode() and #targets > 0 and (now - lastFpsFireClock) >= math.max(getgenv().gatlingcooldown * 0.9, 0.05) then
 				local positions = {}
 				for _, entry in ipairs(targets) do
 					table.insert(positions, entry.Part.Position)
@@ -757,8 +676,6 @@ task.spawn(function()
 		end
 	end
 end)
-
--- Toggle Menu Button
 local ToggleButton = Instance.new("TextButton")
 ToggleButton.Name = "ToggleButton"
 ToggleButton.Size = UDim2.new(0, 100, 0, 35)
@@ -775,7 +692,6 @@ ToggleCorner.CornerRadius = UDim.new(0, 6)
 ToggleCorner.Parent = ToggleButton
 ToggleButton.Parent = ScreenGui
 
--- Main Window
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
 MainFrame.Size = UDim2.new(0, 290, 0, 415)
@@ -806,7 +722,6 @@ local TitleCorner = Instance.new("UICorner")
 TitleCorner.CornerRadius = UDim.new(0, 8)
 TitleCorner.Parent = TitleLabel
 
--- Tab Bar: Main | Visual | Targeting
 local TabBar = Instance.new("Frame")
 TabBar.Name = "TabBar"
 TabBar.Size = UDim2.new(1, -16, 0, 30)
@@ -1046,7 +961,6 @@ local function createToggleButton(parent, name, labelPrefix, globalVar, layoutOr
 	return btn
 end
 
--- MAIN TAB CONTROLS
 createSliderRow(MainPage, "CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, 0.01, true, 1)
 createSliderRow(MainPage, "MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, 1, false, 2)
 createToggleButton(MainPage, "AutoFireButton", "AUTO FIRE", "autofire", 3, function(enabled)
@@ -1054,8 +968,7 @@ createToggleButton(MainPage, "AutoFireButton", "AUTO FIRE", "autofire", 3, funct
 		updateAutoFireHighlight(nil)
 	end
 end)
-createToggleButton(MainPage, "ConsumableSafeButton", "CONSUMABLE SAFE", "consumablesafe", 4)
-createToggleButton(MainPage, "SilentModeButton", "SILENT MODE", "silentmode", 5, function(enabled)
+createToggleButton(MainPage, "SilentModeButton", "SILENT MODE", "silentmode", 4, function(enabled)
 	applySilentMode(enabled)
 end)
 
@@ -1063,7 +976,7 @@ local MultiTargetRow = Instance.new("Frame")
 MultiTargetRow.Name = "MultiTargetRow"
 MultiTargetRow.Size = UDim2.new(1, -6, 0, 36)
 MultiTargetRow.BackgroundTransparency = 1
-MultiTargetRow.LayoutOrder = 6
+MultiTargetRow.LayoutOrder = 5
 MultiTargetRow.Parent = MainPage
 
 local MultiMinus = Instance.new("TextButton")
@@ -1124,8 +1037,6 @@ end)
 MultiPlus.MouseButton1Click:Connect(function()
 	setMaxTargets(getgenv().maxtargets + 1)
 end)
-
--- VISUAL TAB CONTROLS
 local function createEspInstances(npc, primaryPart)
 	local highlight = Instance.new("Highlight")
 	highlight.Name = "ESPHighlight_" .. npc.Name
@@ -1247,7 +1158,6 @@ local function bindNpcFolderListener()
 	end)
 end
 
--- Re-bind automatically if Workspace.NPCs is destroyed & recreated on match restart
 Workspace.ChildAdded:Connect(function(child)
 	if child.Name == "NPCs" then
 		currentNpcFolder = child
@@ -1295,7 +1205,6 @@ ColorButton.MouseButton1Click:Connect(function()
 	applyChosenColorToAllHighlights()
 end)
 
--- TARGETING TAB CONTROLS
 local TargetModeButton = Instance.new("TextButton")
 TargetModeButton.Name = "TargetModeButton"
 TargetModeButton.Size = UDim2.new(1, -6, 0, 35)
@@ -1321,7 +1230,6 @@ createToggleButton(TargetingPage, "IgnoreLeadButton", "Ignore Lead Mutation", "i
 createToggleButton(TargetingPage, "PrioritizeBossButton", "Prioritize Bosses", "prioritizebosses", 3)
 createToggleButton(TargetingPage, "BossFastButton", "Boss Target Fast Enemies", "bosstargetfast", 4)
 
--- Self-healing ESP + distance updater (re-scans & reconnects after game restarts)
 task.spawn(function()
 	local lastObservedFolder = currentNpcFolder
 	while ScreenGui.Parent do
@@ -1397,7 +1305,6 @@ ToggleButton.MouseButton1Click:Connect(function()
 	MainFrame.Visible = not MainFrame.Visible
 end)
 
--- Draggable Title Bar
 local dragging, dragInput, dragStart, startPos
 local function updateDrag(input)
 	local delta = input.Position - dragStart
