@@ -15,10 +15,6 @@ getgenv().gatlingcooldown = getgenv().gatlingcooldown or 0.05
 getgenv().multiplytimes = getgenv().multiplytimes or 10
 getgenv().maxtargets = getgenv().maxtargets or 6
 getgenv().norecoil = (getgenv().norecoil == nil) and true or getgenv().norecoil
-getgenv().autofire = (getgenv().autofire == nil) and false or getgenv().autofire
-
--- Gatling Gun Stats has FlyingDetection + HiddenDetection, but NO LeadDetection
-getgenv().ignoreLeads = (getgenv().ignoreLeads == nil) and true or getgenv().ignoreLeads
 
 getgenv().npcesp = (getgenv().npcesp == nil) and false or getgenv().npcesp
 getgenv().espHighlight = (getgenv().espHighlight == nil) and true or getgenv().espHighlight
@@ -71,7 +67,6 @@ local lastKnownNpcHealth = setmetatable({}, { __mode = "k" })
 
 local activeAnimator = nil
 local reloadUntilClock = 0
-local lastFpsFireClock = 0
 
 local function isRunActive()
 	return getgenv().gatlingRunToken == currentRunToken
@@ -110,34 +105,6 @@ local function canAnimatorFire(animator)
 		end
 	end)
 	return allowed
-end
-
-local function isGatlingGunPresent()
-	if not towerFolder or not towerFolder.Parent then return false end
-	if not gganim or not camcontroller or not ggchannel then return false end
-
-	local char = localPlayer.Character
-	if char then
-		for _, desc in ipairs(char:GetDescendants()) do
-			if desc.Name:lower():find("gatling", 1, true) then
-				return true
-			end
-		end
-	end
-
-	for _, desc in ipairs(Workspace:GetDescendants()) do
-		if (desc:IsA("Model") or desc:IsA("Tool") or desc:IsA("Folder")) and desc.Name:lower():find("gatling", 1, true) then
-			local ownerId = desc:GetAttribute("OwnerId") or desc:GetAttribute("UserId") or desc:GetAttribute("PlayerId")
-			local ownerVal = desc:FindFirstChild("Owner") or desc:FindFirstChild("Player")
-			if ownerId == localPlayer.UserId or (ownerVal and ownerVal:IsA("ObjectValue") and ownerVal.Value == localPlayer) then
-				return true
-			end
-			if char and desc:IsDescendantOf(char) then
-				return true
-			end
-		end
-	end
-	return false
 end
 
 local function getNpcFolder()
@@ -207,51 +174,6 @@ local function isNpcModel(model)
 	return true
 end
 
--- Lead detection check: Gatling Gun lacks LeadDetection (has Flying & Hidden)
-local function isLeadEnemy(npc)
-	if not npc then return false end
-	local linked = resolveLinkedEntity(npc)
-	local targets = { npc }
-	if linked and linked ~= npc then
-		table.insert(targets, linked)
-	end
-
-	for _, inst in ipairs(targets) do
-		local n = normalizeEnemyKey(inst.Name)
-		if n:find("lead", 1, true) or n:find("plated", 1, true) then
-			return true
-		end
-
-		for attrName, attrVal in pairs(inst:GetAttributes()) do
-			local k = tostring(attrName):lower()
-			if (k:find("lead", 1, true) or k:find("immune", 1, true) or k:find("status", 1, true))
-				and (attrVal == true or (typeof(attrVal) == "string" and attrVal:lower():find("lead", 1, true)))
-			then
-				return true
-			end
-		end
-
-		for _, tag in ipairs(CollectionService:GetTags(inst)) do
-			local t = tostring(tag):lower()
-			if t:find("lead", 1, true) or t:find("leaddetection", 1, true) then
-				return true
-			end
-		end
-
-		for _, desc in ipairs(inst:GetDescendants()) do
-			if desc:IsA("BoolValue") or desc:IsA("StringValue") then
-				local dn = desc.Name:lower()
-				if dn:find("lead", 1, true) then
-					if desc:IsA("BoolValue") and desc.Value == true then return true end
-					if desc:IsA("StringValue") and desc.Value:lower():find("lead", 1, true) then return true end
-				end
-			end
-		end
-	end
-
-	return false
-end
-
 local function getTargetPart(npc)
 	local folder = getNpcFolder()
 	if not folder or not npc or not npc:IsA("Model") or not npc:IsDescendantOf(folder) then return nil end
@@ -280,7 +202,6 @@ local function getOriginPosition()
 	return cam and cam.CFrame.Position or Vector3.zero
 end
 
--- Non-Humanoid health reader (Attributes, Number/IntValues, linked entities, cache)
 local CURRENT_HP_KEYS = {
 	health = true, hp = true, currenthealth = true, currenthp = true,
 	healthvalue = true, hpvalue = true, shield = true,
@@ -384,7 +305,6 @@ end
 
 local function isValidTarget(npc)
 	if not isNpcModel(npc) or not isNpcAlive(npc) then return false end
-	if getgenv().ignoreLeads == true and isLeadEnemy(npc) then return false end
 	local maxHp, passesGate = evaluateMaxHealthGate(npc)
 	if maxHp <= 0 or not passesGate then return false end
 	return getTargetPart(npc) ~= nil
@@ -395,7 +315,7 @@ local function getModelKey(model)
 	return ok and tostring(id) or model.Name
 end
 
-local function getRankedAutoFireTargets(limit)
+local function getRankedTargets(limit)
 	local folder = getNpcFolder()
 	if not folder then return {} end
 	local origin = getOriginPosition()
@@ -468,15 +388,6 @@ local function dispatchShots(targets, burstCount)
 	end
 end
 
-local function isInFpsMode()
-	local cam = Workspace.CurrentCamera
-	if not cam then return false end
-	if localPlayer.CameraMode == Enum.CameraMode.LockFirstPerson then return true end
-	local head = localPlayer.Character and localPlayer.Character:FindFirstChild("Head")
-	if head and (cam.CFrame.Position - head.Position).Magnitude < 1.5 then return true end
-	return false
-end
-
 gganim._fireGun = function(arg1)
 	activeAnimator = arg1
 	local cd = tonumber(getgenv().gatlingcooldown) or 0.05
@@ -487,11 +398,6 @@ gganim._fireGun = function(arg1)
 
 	if isReloading(arg1) then
 		task.wait(0.25)
-		return
-	end
-
-	if getgenv().autofire == true then
-		task.wait(math.max(cd, 0.05))
 		return
 	end
 
@@ -510,9 +416,8 @@ gganim._fireGun = function(arg1)
 			end)
 		end
 
-		lastFpsFireClock = os.clock()
 		local hitLimit = math.max(1, math.round(tonumber(getgenv().maxtargets) or 3))
-		local targets = getRankedAutoFireTargets(hitLimit)
+		local targets = getRankedTargets(hitLimit)
 		if #targets > 0 then
 			dispatchShots(targets, getgenv().multiplytimes)
 		end
@@ -520,33 +425,6 @@ gganim._fireGun = function(arg1)
 
 	pcall(function() arg1:Wait(cd) end)
 end
-
-task.spawn(function()
-	while ScreenGui.Parent and isRunActive() do
-		local cd = tonumber(getgenv().gatlingcooldown) or 0.05
-		if getgenv().autofire == true and isGatlingGunPresent() then
-			if isReloading(activeAnimator) then
-				task.wait(0.25)
-				continue
-			end
-
-			if canAnimatorFire(activeAnimator) then
-				local hitLimit = math.max(1, math.round(tonumber(getgenv().maxtargets) or 3))
-				local targets = getRankedAutoFireTargets(hitLimit)
-				local now = os.clock()
-				if #targets > 0 and (not isInFpsMode() or (now - lastFpsFireClock) >= math.max(cd * 0.9, 0.05)) then
-					if activeAnimator and activeAnimator._fire then
-						pcall(function() activeAnimator:_fire(targets[1].Part.Position) end)
-					end
-					dispatchShots(targets, getgenv().multiplytimes)
-				end
-			end
-			task.wait(math.max(cd, 0.05))
-		else
-			task.wait(0.15)
-		end
-	end
-end)
 local ToggleButton = Instance.new("TextButton")
 ToggleButton.Name = "ToggleButton"
 ToggleButton.Size = UDim2.new(0, 100, 0, 35)
@@ -787,13 +665,7 @@ end
 
 createSliderRow(MainPage, "CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, 0.01, true, 1)
 createSliderRow(MainPage, "MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, 1, false, 2)
-createToggleButton(MainPage, "AutoFireButton", "AUTO FIRE", "autofire", 3, function(enabled)
-	if not enabled then
-		reloadUntilClock = 0
-	end
-end)
-createToggleButton(MainPage, "NoRecoilButton", "NO RECOIL", "norecoil", 4)
-createToggleButton(MainPage, "IgnoreLeadsButton", "IGNORE LEADS (NO LEAD DET)", "ignoreLeads", 5)
+createToggleButton(MainPage, "NoRecoilButton", "NO RECOIL", "norecoil", 3)
 
 createToggleButton(VisualPage, "EspButton", "NPC ESP", "npcesp", 1)
 createToggleButton(VisualPage, "HighlightButton", "ESP Highlight", "espHighlight", 2)
@@ -927,7 +799,6 @@ end
 
 local function ensureEspForNpc(npc)
 	if not isNpcModel(npc) or not isNpcAlive(npc) then return end
-	if getgenv().ignoreLeads == true and isLeadEnemy(npc) then return end
 	local primaryPart = getTargetPart(npc)
 	if not primaryPart then return end
 
@@ -958,11 +829,7 @@ local function scanExistingNpcs()
 		if desc:IsA("Model") and not isTeamContainer(desc) and not isPlayerTowerModel(desc) then
 			getNpcHealthPair(desc)
 			if getgenv().npcesp and isNpcModel(desc) and isNpcAlive(desc) then
-				if getgenv().ignoreLeads == true and isLeadEnemy(desc) then
-					destroyEspEntry(desc)
-				else
-					ensureEspForNpc(desc)
-				end
+				ensureEspForNpc(desc)
 			end
 		end
 	end
@@ -978,9 +845,7 @@ local function bindNpcFolderListener()
 				if desc.Parent and not isTeamContainer(desc) and not isPlayerTowerModel(desc) then
 					getNpcHealthPair(desc)
 					if getgenv().npcesp and isNpcModel(desc) and isNpcAlive(desc) then
-						if not (getgenv().ignoreLeads == true and isLeadEnemy(desc)) then
-							ensureEspForNpc(desc)
-						end
+						ensureEspForNpc(desc)
 					end
 				end
 			end)
@@ -1007,7 +872,7 @@ task.spawn(function()
 			local origin = getOriginPosition()
 			local ranked = {}
 			for npc, entry in pairs(espRegistry) do
-				if not isNpcAlive(npc) or (getgenv().ignoreLeads == true and isLeadEnemy(npc)) then
+				if not isNpcAlive(npc) then
 					destroyEspEntry(npc)
 				else
 					local part = (entry.Part and entry.Part.Parent) and entry.Part or getTargetPart(npc)
