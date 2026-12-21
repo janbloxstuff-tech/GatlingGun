@@ -1,119 +1,112 @@
+local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
-local CollectionService = game:GetService("CollectionService")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
-getgenv().gatlingRunToken = (getgenv().gatlingRunToken or 0) + 1
-local currentRunToken = getgenv().gatlingRunToken
+-- Setup Core Framework & State Management
+getgenv().gatlingcooldown = 0.05
+getgenv().multiplytimes = 10
+getgenv().norecoil = true
+getgenv().fastprojectile = true
+getgenv().projectilemult = 5
+getgenv().npcesp = false
+getgenv().esphighlight = true
+getgenv().esphealth = true
+getgenv().espdistance = true
 
-getgenv().gatlingcooldown = getgenv().gatlingcooldown or 0.05
-getgenv().multiplytimes = getgenv().multiplytimes or 10
-getgenv().maxtargets = getgenv().maxtargets or 6
-getgenv().norecoil = (getgenv().norecoil == nil) and true or getgenv().norecoil
+-- Hooks into game networking and animators
+local ggchannel = require(game:GetService("ReplicatedStorage").Resources.Universal.NewNetwork).Channel("GatlingGun")
+local gatlingTower = game:GetService("ReplicatedStorage").Content.Tower["Gatling Gun"]
+local gganim = require(gatlingTower.Animator)
 
-getgenv().npcesp = (getgenv().npcesp == nil) and false or getgenv().npcesp
-getgenv().espHighlight = (getgenv().espHighlight == nil) and true or getgenv().espHighlight
-getgenv().espDistance = (getgenv().espDistance == nil) and true or getgenv().espDistance
-getgenv().espHealth = (getgenv().espHealth == nil) and true or getgenv().espHealth
-getgenv().espcolor = getgenv().espcolor or Color3.fromRGB(255, 65, 65)
+local function applyFastProjectileStats(statsTable)
+	if not getgenv().fastprojectile or typeof(statsTable) ~= "table" then return end
+	local mult = tonumber(getgenv().projectilemult) or 5
+	for key, val in pairs(statsTable) do
+		if typeof(key) == "string" and typeof(val) == "number" then
+			local lk = key:lower()
+			if lk:find("speed") or lk:find("velocity") or lk:find("bullet") or lk:find("projectile") then
+				statsTable[key] = val * mult
+			end
+		end
+	end
+end
+
+gganim._fireGun = function(arg1)
+	local canFire = true
+
+	if arg1.Replicator then
+		if arg1.Replicator:Get("Reloading") == true then
+			task.wait(getgenv().fastprojectile and 0.1 or 1.0)
+		end
+		if arg1.Replicator:Get("Minigun") then
+			canFire = arg1.Replicator:Get("CanFire")
+		end
+	end
+
+	if arg1.Stats then
+		applyFastProjectileStats(arg1.Stats)
+		if typeof(arg1.Stats.Attributes) == "table" then
+			applyFastProjectileStats(arg1.Stats.Attributes)
+		end
+	end
+
+	local camcontroller = require(gatlingTower.Animator.CameraController)
+
+	if canFire then
+		arg1:_fire(camcontroller.position)
+		if not getgenv().norecoil then
+			local stores = require(game:GetService("ReplicatedStorage").Client.Interfaces.Stores)
+			stores.CrosshairStore.store:dispatch({
+				["type"] = "addSpread",
+				["spread"] = arg1.Stats.Attributes.SpreadAdd or 10
+			})
+			camcontroller.recoil(arg1.Stats.Attributes.Recoil or 0.03)
+		end
+	end
+
+	local camposition = camcontroller.result and camcontroller.result.Position or camcontroller.position
+	if camposition then
+		local fireCount = getgenv().multiplytimes * (getgenv().fastprojectile and 2 or 1)
+		local sync = workspace:GetAttribute("Sync")
+		local serverNow = workspace:GetServerTimeNow()
+		for i = 1, fireCount do
+			if getgenv().fastprojectile then
+				local lookVec = (camcontroller.result and camcontroller.result.LookVector)
+					or (Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame.LookVector)
+					or Vector3.zero
+				local leadPos = camposition + (lookVec * (getgenv().projectilemult * 2))
+				ggchannel:fireServer("Fire", leadPos, sync, serverNow)
+			else
+				ggchannel:fireServer("Fire", camposition, sync, serverNow)
+			end
+		end
+	end
+	arg1:Wait(getgenv().gatlingcooldown)
+end
+
+-- NPC Health & Distance Helpers
+local CURRENT_HP_KEYS = {
+	health = true, hp = true, currenthealth = true, currenthp = true,
+	healthvalue = true, hpvalue = true, shield = true,
+}
+
+local MAX_HP_KEYS = {
+	maxhealth = true, maxhp = true, max_health = true, max_hp = true,
+	maxhealthvalue = true, maxhpvalue = true,
+}
+
+local lastKnownNpcHealth = setmetatable({}, { __mode = "k" })
+local latestEnemyHealthByKey = {}
 
 local function normalizeEnemyKey(name)
 	if typeof(name) ~= "string" then return "" end
 	local spaced = name:gsub("([a-z])([A-Z])", "%1 %2"):gsub("_", " "):gsub("%s+", " ")
 	return spaced:match("^%s*(.-)%s*$"):lower()
-end
-
-local function formatEnemyDisplayName(name)
-	if typeof(name) ~= "string" then return "" end
-	local spaced = name:gsub("([a-z])([A-Z])", "%1 %2"):gsub("_", " "):gsub("%s+", " ")
-	return spaced:match("^%s*(.-)%s*$")
-end
-
-local MAX_ACTIVE_HIGHLIGHTS = 28
-
-local ESP_COLOR_PRESETS = {
-	{ Name = "Red", Color = Color3.fromRGB(255, 65, 65) },
-	{ Name = "Cyan", Color = Color3.fromRGB(0, 200, 255) },
-	{ Name = "Lime", Color = Color3.fromRGB(80, 235, 110) },
-	{ Name = "Gold", Color = Color3.fromRGB(255, 195, 45) },
-	{ Name = "Violet", Color = Color3.fromRGB(185, 95, 255) },
-	{ Name = "Coral", Color = Color3.fromRGB(255, 125, 95) },
-	{ Name = "Teal", Color = Color3.fromRGB(45, 215, 195) },
-	{ Name = "Magenta", Color = Color3.fromRGB(240, 80, 190) },
-	{ Name = "White", Color = Color3.fromRGB(245, 245, 250) },
-}
-local currentColorIndex = 1
-
-pcall(function()
-	RunService:UnbindFromRenderStep("GatlingAutoAimAssist")
-end)
-
-local ggchannel = require(ReplicatedStorage.Resources.Universal.NewNetwork).Channel("GatlingGun")
-local towerFolder = ReplicatedStorage.Content.Tower["Gatling Gun"]
-local gganim = require(towerFolder.Animator)
-local camcontroller = require(towerFolder.Animator.CameraController)
-
-local currentNpcFolder = Workspace:FindFirstChild("NPCs") or Workspace:WaitForChild("NPCs")
-local npcAddedConn = nil
-local espRegistry = {}
-local maxHealthBaselineByName = {}
-local latestEnemyHealthByKey = {}
-local lastKnownNpcHealth = setmetatable({}, { __mode = "k" })
-
-local activeAnimator = nil
-local reloadUntilClock = 0
-
-local function isRunActive()
-	return getgenv().gatlingRunToken == currentRunToken
-end
-
-local function isReloading(animator)
-	if os.clock() < reloadUntilClock then
-		return true
-	end
-	local rep = animator and animator.Replicator
-	if not rep then return false end
-	local reloading = false
-	pcall(function()
-		reloading = (rep:Get("Reloading") == true)
-	end)
-	if reloading then
-		reloadUntilClock = math.max(reloadUntilClock, os.clock() + 1.0)
-		return true
-	end
-	return false
-end
-
-local function canAnimatorFire(animator)
-	if isReloading(animator) then
-		return false
-	end
-	local rep = animator and animator.Replicator
-	if not rep then return true end
-	local allowed = true
-	pcall(function()
-		if rep:Get("Minigun") then
-			local flag = rep:Get("CanFire")
-			if flag ~= nil then
-				allowed = (flag == true)
-			end
-		end
-	end)
-	return allowed
-end
-
-local function getNpcFolder()
-	if currentNpcFolder and currentNpcFolder.Parent == Workspace then
-		return currentNpcFolder
-	end
-	local found = Workspace:FindFirstChild("NPCs")
-	if found then currentNpcFolder = found end
-	return currentNpcFolder
 end
 
 local function resolveLinkedEntity(model)
@@ -124,92 +117,6 @@ local function resolveLinkedEntity(model)
 	end
 	return nil
 end
-
-local function isTeamContainer(inst)
-	return inst.Name == "Red" or inst.Name == "Blue"
-end
-
-local function isPlayerTowerModel(model)
-	if not model or not model:IsA("Model") then return false end
-	if model == localPlayer.Character then return true end
-
-	local ownerId = model:GetAttribute("OwnerId") or model:GetAttribute("UserId") or model:GetAttribute("PlayerId")
-	if ownerId == localPlayer.UserId then return true end
-
-	local ownerVal = model:FindFirstChild("Owner") or model:FindFirstChild("Player")
-	if ownerVal and ownerVal:IsA("ObjectValue") and ownerVal.Value == localPlayer then
-		return true
-	end
-
-	local nameLower = model.Name:lower()
-	if nameLower:find("tower", 1, true)
-		or nameLower:find("gatling", 1, true)
-		or nameLower:find("turret", 1, true)
-		or nameLower:find(localPlayer.Name:lower(), 1, true)
-	then
-		return true
-	end
-
-	for _, tag in ipairs(CollectionService:GetTags(model)) do
-		local t = tostring(tag):lower()
-		if t:find("tower", 1, true) or t:find("playerunit", 1, true) then
-			return true
-		end
-	end
-	return false
-end
-
-local function isNpcModel(model)
-	local folder = getNpcFolder()
-	if not folder or not model or not model:IsA("Model") then return false end
-	if isTeamContainer(model) or isPlayerTowerModel(model) then return false end
-	if not model:IsDescendantOf(folder) then return false end
-	local parent = model.Parent
-	while parent and parent ~= folder do
-		if parent:IsA("Model") and not isTeamContainer(parent) then
-			return false
-		end
-		parent = parent.Parent
-	end
-	return true
-end
-
-local function getTargetPart(npc)
-	local folder = getNpcFolder()
-	if not folder or not npc or not npc:IsA("Model") or not npc:IsDescendantOf(folder) then return nil end
-	local hitbox = npc:FindFirstChild("Hitbox")
-	if hitbox and hitbox:IsA("BasePart") and hitbox:IsDescendantOf(folder) then return hitbox end
-	if npc.PrimaryPart and npc.PrimaryPart:IsA("BasePart") and npc.PrimaryPart:IsDescendantOf(folder) then
-		return npc.PrimaryPart
-	end
-	local hrp = npc:FindFirstChild("HumanoidRootPart")
-	if hrp and hrp:IsA("BasePart") and hrp:IsDescendantOf(folder) then return hrp end
-	local head = npc:FindFirstChild("Head")
-	if head and head:IsA("BasePart") and head:IsDescendantOf(folder) then return head end
-	for _, desc in ipairs(npc:GetDescendants()) do
-		if desc:IsA("BasePart") and desc:IsDescendantOf(folder) then
-			return desc
-		end
-	end
-	return nil
-end
-
-local function getOriginPosition()
-	local character = localPlayer.Character
-	local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head"))
-	if root and root:IsA("BasePart") then return root.Position end
-	local cam = Workspace.CurrentCamera
-	return cam and cam.CFrame.Position or Vector3.zero
-end
-
-local CURRENT_HP_KEYS = {
-	health = true, hp = true, currenthealth = true, currenthp = true,
-	healthvalue = true, hpvalue = true, shield = true,
-}
-local MAX_HP_KEYS = {
-	maxhealth = true, maxhp = true, max_health = true, max_hp = true,
-	maxhealthvalue = true, maxhpvalue = true,
-}
 
 local function readHealthFromRoot(root, keySet)
 	if not root or typeof(root) ~= "Instance" then return nil end
@@ -244,21 +151,15 @@ local function getNpcHealthPair(npc)
 	end
 
 	local cached = lastKnownNpcHealth[npc]
-	if curHp == nil and cached then
-		curHp = cached.Current
-	end
-	if maxHp == nil and cached then
-		maxHp = cached.Max
-	end
+	if curHp == nil and cached then curHp = cached.Current end
+	if maxHp == nil and cached then maxHp = cached.Max end
 
 	local key = normalizeEnemyKey(npc.Name)
 	if maxHp and maxHp > 0 and key ~= "" then
 		latestEnemyHealthByKey[key] = maxHp
 	end
 
-	if curHp == nil and maxHp and maxHp > 0 then
-		curHp = maxHp
-	end
+	if curHp == nil and maxHp and maxHp > 0 then curHp = maxHp end
 	if maxHp == nil and curHp and curHp > 0 then
 		maxHp = latestEnemyHealthByKey[key] or curHp
 	end
@@ -273,86 +174,48 @@ local function getNpcHealthPair(npc)
 	return curHp, math.max(maxHp, curHp)
 end
 
-local function evaluateMaxHealthGate(npc)
-	local _, maxHp = getNpcHealthPair(npc)
-	local key = normalizeEnemyKey(npc.Name)
-	local prevMax = maxHealthBaselineByName[key]
-	if prevMax == nil or maxHp > prevMax then
-		maxHealthBaselineByName[key] = maxHp
-		return maxHp, true
-	end
-	if maxHp < prevMax then
-		return maxHp, false
-	end
-	return maxHp, true
+local function formatHealthShort(val)
+	if not val or val <= 0 then return "--" end
+	if val >= 1000000 then return string.format("%.1fM", val / 1000000) end
+	if val >= 1000 then return string.format("%.1fk", val / 1000) end
+	return tostring(math.round(val))
 end
 
-local function isNpcAlive(npc)
-	local folder = getNpcFolder()
-	if not folder or not npc or not npc.Parent or not npc:IsDescendantOf(folder) then return false end
-	if isPlayerTowerModel(npc) then return false end
-	if npc:GetAttribute("Dead") == true or npc:GetAttribute("IsDead") == true or npc:GetAttribute("Eliminated") == true then
-		return false
-	end
-	for _, tag in ipairs(CollectionService:GetTags(npc)) do
-		local t = tostring(tag):lower()
-		if t == "dead" or t == "eliminated" then return false end
-	end
+local function getOriginPosition()
+	local character = localPlayer.Character
+	local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head"))
+	if root and root:IsA("BasePart") then return root.Position end
+	local cam = Workspace.CurrentCamera
+	return cam and cam.CFrame.Position or Vector3.zero
+end
+
+local function getTargetPart(npc)
+	if not npc or not npc:IsA("Model") then return nil end
+	return npc:FindFirstChild("Hitbox")
+		or npc.PrimaryPart
+		or npc:FindFirstChild("HumanoidRootPart")
+		or npc:FindFirstChild("Head")
+		or npc:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function getNpcHealthAndDistance(npc)
 	local curHp, maxHp = getNpcHealthPair(npc)
-	if maxHp <= 0 or curHp <= 0 then return false end
-	return true
+	local part = getTargetPart(npc)
+	local dist = part and (part.Position - getOriginPosition()).Magnitude or nil
+	return {
+		CurrentHealth = curHp,
+		MaxHealth = maxHp,
+		FormattedHealth = formatHealthShort((curHp > 0 and curHp) or maxHp),
+		DistanceStuds = dist,
+		FormattedDistance = dist and (tostring(math.round(dist)) .. " studs") or "--",
+	}
 end
-
-local function isValidTarget(npc)
-	if not isNpcModel(npc) or not isNpcAlive(npc) then return false end
-	local maxHp, passesGate = evaluateMaxHealthGate(npc)
-	if maxHp <= 0 or not passesGate then return false end
-	return getTargetPart(npc) ~= nil
-end
-
-local function getModelKey(model)
-	local ok, id = pcall(function() return model:GetDebugId() end)
-	return ok and tostring(id) or model.Name
-end
-
-local function getRankedTargets(limit)
-	local folder = getNpcFolder()
-	if not folder then return {} end
-	local origin = getOriginPosition()
-	local candidates = {}
-
-	for _, desc in ipairs(folder:GetDescendants()) do
-		if desc:IsA("Model") and isValidTarget(desc) then
-			local part = getTargetPart(desc)
-			if part then
-				local _, maxHp = getNpcHealthPair(desc)
-				table.insert(candidates, {
-					Model = desc,
-					Part = part,
-					MaxHealth = maxHp,
-					Dist = (part.Position - origin).Magnitude,
-					Key = getModelKey(desc),
-				})
-			end
-		end
-	end
-
-	table.sort(candidates, function(a, b)
-		if a.MaxHealth ~= b.MaxHealth then return a.MaxHealth > b.MaxHealth end
-		if a.Dist ~= b.Dist then return a.Dist < b.Dist end
-		return a.Key < b.Key
-	end)
-
-	local selected = {}
-	for i = 1, math.min(limit, #candidates) do
-		table.insert(selected, candidates[i])
-	end
-	return selected
-end
+-- Destroy Old GUI Instance if it exists
 if playerGui:FindFirstChild("GatlingModGui") then
 	playerGui.GatlingModGui:Destroy()
 end
 
+-- UI Creation Elements
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "GatlingModGui"
 ScreenGui.ResetOnSpawn = false
@@ -360,71 +223,6 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.DisplayOrder = 999999999
 ScreenGui.Parent = playerGui
 
-local EspHighlightFolder = Instance.new("Folder")
-EspHighlightFolder.Name = "GatlingEspHighlights"
-EspHighlightFolder.Parent = ScreenGui
-
-local EspBillboardFolder = Instance.new("Folder")
-EspBillboardFolder.Name = "GatlingEspBillboards"
-EspBillboardFolder.Parent = ScreenGui
-
-local function dispatchShots(targets, burstCount)
-	if not isRunActive() or #targets == 0 then return end
-	local syncAttr = Workspace:GetAttribute("Sync")
-	local serverNow = Workspace:GetServerTimeNow()
-	local burst = math.max(1, math.round(burstCount))
-
-	for _, entry in ipairs(targets) do
-		local pos = entry.Part.Position
-		for _ = 1, burst do
-			pcall(function()
-				ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
-			end)
-		end
-		pcall(function()
-			ggchannel:fireServer("Hit", pos, syncAttr, serverNow)
-			ggchannel:fireServer("Fire", pos, syncAttr, serverNow)
-		end)
-	end
-end
-
-gganim._fireGun = function(arg1)
-	activeAnimator = arg1
-	local cd = tonumber(getgenv().gatlingcooldown) or 0.05
-	if not isRunActive() then
-		pcall(function() arg1:Wait(cd) end)
-		return
-	end
-
-	if isReloading(arg1) then
-		task.wait(0.25)
-		return
-	end
-
-	if canAnimatorFire(arg1) then
-		local firePos = (camcontroller and camcontroller.position) or (Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame.Position) or Vector3.zero
-		pcall(function() arg1:_fire(firePos) end)
-
-		if not getgenv().norecoil then
-			pcall(function()
-				local stores = require(ReplicatedStorage.Client.Interfaces.Stores)
-				stores.CrosshairStore.store:dispatch({
-					["type"] = "addSpread",
-					["spread"] = (arg1.Stats and arg1.Stats.Attributes and arg1.Stats.Attributes.SpreadAdd) or 10
-				})
-				camcontroller.recoil((arg1.Stats and arg1.Stats.Attributes and arg1.Stats.Attributes.Recoil) or 0.03)
-			end)
-		end
-
-		local hitLimit = math.max(1, math.round(tonumber(getgenv().maxtargets) or 3))
-		local targets = getRankedTargets(hitLimit)
-		if #targets > 0 then
-			dispatchShots(targets, getgenv().multiplytimes)
-		end
-	end
-
-	pcall(function() arg1:Wait(cd) end)
-end
 local ToggleButton = Instance.new("TextButton")
 ToggleButton.Name = "ToggleButton"
 ToggleButton.Size = UDim2.new(0, 100, 0, 35)
@@ -436,289 +234,376 @@ ToggleButton.Font = Enum.Font.SourceSansBold
 ToggleButton.Text = "Toggle Menu"
 ToggleButton.BorderSizePixel = 0
 ToggleButton.Parent = ScreenGui
-Instance.new("UICorner", ToggleButton).CornerRadius = UDim.new(0, 6)
+
+local ToggleCorner = Instance.new("UICorner")
+ToggleCorner.CornerRadius = UDim.new(0, 6)
+ToggleCorner.Parent = ToggleButton
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(0, 316, 0, 390)
-MainFrame.Position = UDim2.new(0.5, -158, 0.5, -195)
-MainFrame.BackgroundColor3 = Color3.fromRGB(24, 26, 33)
+MainFrame.Size = UDim2.new(0, 260, 0, 230)
+MainFrame.Position = UDim2.new(0.5, -130, 0.4, -120)
+MainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 MainFrame.BorderSizePixel = 0
-MainFrame.Active = true
-MainFrame.ClipsDescendants = true
 MainFrame.Visible = true
 MainFrame.Parent = ScreenGui
-Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 8)
+MainCorner.Parent = MainFrame
 
 local TitleLabel = Instance.new("TextButton")
 TitleLabel.Name = "TitleLabel"
-TitleLabel.Size = UDim2.new(1, 0, 0, 36)
-TitleLabel.BackgroundColor3 = Color3.fromRGB(32, 35, 45)
+TitleLabel.Size = UDim2.new(1, 0, 0, 35)
+TitleLabel.Position = UDim2.new(0, 0, 0, 0)
+TitleLabel.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
 TitleLabel.BorderSizePixel = 0
-TitleLabel.Active = true
 TitleLabel.Text = "Gatling Gun Configuration"
 TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 TitleLabel.TextSize = 15
 TitleLabel.Font = Enum.Font.SourceSansBold
 TitleLabel.AutoButtonColor = false
-TitleLabel.ZIndex = 3
 TitleLabel.Parent = MainFrame
-Instance.new("UICorner", TitleLabel).CornerRadius = UDim.new(0, 10)
 
+local TitleCorner = Instance.new("UICorner")
+TitleCorner.CornerRadius = UDim.new(0, 8)
+TitleCorner.Parent = TitleLabel
+
+-- Tab Bar (Main / Visuals)
 local TabBar = Instance.new("Frame")
 TabBar.Name = "TabBar"
-TabBar.Size = UDim2.new(1, -16, 0, 30)
-TabBar.Position = UDim2.new(0, 8, 0, 42)
+TabBar.Size = UDim2.new(1, -20, 0, 28)
+TabBar.Position = UDim2.new(0, 10, 0, 40)
 TabBar.BackgroundTransparency = 1
-TabBar.ZIndex = 2
 TabBar.Parent = MainFrame
 
 local TabLayout = Instance.new("UIListLayout")
 TabLayout.FillDirection = Enum.FillDirection.Horizontal
 TabLayout.Padding = UDim.new(0, 6)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 TabLayout.Parent = TabBar
 
-local pages, tabButtons = {}, {}
-local function createTabPage(name, order)
+local function makeTabButton(text)
 	local btn = Instance.new("TextButton")
-	btn.Name = name .. "Tab"
 	btn.Size = UDim2.new(0.5, -3, 1, 0)
-	btn.LayoutOrder = order
-	btn.BackgroundColor3 = Color3.fromRGB(40, 44, 56)
-	btn.TextColor3 = Color3.fromRGB(220, 224, 232)
+	btn.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+	btn.TextColor3 = Color3.fromRGB(220, 220, 220)
 	btn.TextSize = 13
 	btn.Font = Enum.Font.SourceSansBold
-	btn.Text = name
+	btn.Text = text
 	btn.BorderSizePixel = 0
-	btn.ZIndex = 2
 	btn.Parent = TabBar
-	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
 
-	local page = Instance.new("ScrollingFrame")
-	page.Name = name .. "Page"
-	page.Size = UDim2.new(1, -16, 1, -84)
-	page.Position = UDim2.new(0, 8, 0, 78)
-	page.BackgroundTransparency = 1
-	page.ScrollBarThickness = 4
-	page.CanvasSize = UDim2.new(0, 0, 0, 0)
-	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	page.Visible = false
-	page.ZIndex = 2
-	page.Parent = MainFrame
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 5)
+	corner.Parent = btn
+	return btn
+end
+
+local MainTabButton = makeTabButton("Main")
+local VisualsTabButton = makeTabButton("Visuals")
+
+local function makePage(name)
+	local frame = Instance.new("Frame")
+	frame.Name = name
+	frame.Size = UDim2.new(1, 0, 1, -72)
+	frame.Position = UDim2.new(0, 0, 0, 72)
+	frame.BackgroundTransparency = 1
+	frame.Parent = MainFrame
 
 	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 8)
+	layout.Padding = UDim.new(0, 6)
 	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Parent = page
+	layout.Parent = frame
 
-	pages[name] = page
-	tabButtons[name] = btn
-	return page
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 8)
+	pad.Parent = frame
+	return frame
 end
 
-local MainPage = createTabPage("Main", 1)
-local VisualPage = createTabPage("Visual", 2)
+local MainPage = makePage("MainPage")
+local VisualsPage = makePage("VisualsPage")
+VisualsPage.Visible = false
 
-local function selectTab(name)
-	for tabName, page in pairs(pages) do
-		local active = (tabName == name)
-		page.Visible = active
-		tabButtons[tabName].BackgroundColor3 = active and Color3.fromRGB(68, 128, 225) or Color3.fromRGB(40, 44, 56)
-	end
+local currentTab = "Main"
+
+local function resizeFrameForPage(page)
+	local layout = page:FindFirstChildOfClass("UIListLayout")
+	local pad = page:FindFirstChildOfClass("UIPadding")
+	local contentHeight = layout and layout.AbsoluteContentSize.Y or 0
+	local padHeight = pad and (pad.PaddingTop.Offset + pad.PaddingBottom.Offset) or 0
+	local totalHeight = math.max(130, 72 + contentHeight + padHeight)
+	MainFrame.Size = UDim2.new(0, 260, 0, totalHeight)
 end
 
-for tabName, btn in pairs(tabButtons) do
-	btn.MouseButton1Click:Connect(function() selectTab(tabName) end)
+local function setActiveTab(tabName)
+	currentTab = tabName
+	local isMain = (tabName == "Main")
+	MainPage.Visible = isMain
+	VisualsPage.Visible = not isMain
+
+	MainTabButton.BackgroundColor3 = isMain and Color3.fromRGB(65, 120, 200) or Color3.fromRGB(40, 40, 48)
+	VisualsTabButton.BackgroundColor3 = (not isMain) and Color3.fromRGB(65, 120, 200) or Color3.fromRGB(40, 40, 48)
+
+	resizeFrameForPage(isMain and MainPage or VisualsPage)
 end
-selectTab("Main")
+
+setActiveTab("Main")
+MainTabButton.MouseButton1Click:Connect(function() setActiveTab("Main") end)
+VisualsTabButton.MouseButton1Click:Connect(function() setActiveTab("Visuals") end)
 
 local function roundValue(val, isDecimal)
-	return isDecimal and (math.round(val * 100) / 100) or math.round(val)
+	if not isDecimal then
+		return math.round(val)
+	end
+	return math.round(val * 100) / 100
 end
 
 local function createSliderRow(parent, name, labelText, globalVar, minVal, maxVal, stepVal, isDecimal, layoutOrder)
 	local Row = Instance.new("Frame")
 	Row.Name = name
-	Row.Size = UDim2.new(1, -6, 0, 54)
-	Row.BackgroundColor3 = Color3.fromRGB(32, 35, 45)
-	Row.BorderSizePixel = 0
+	Row.Size = UDim2.new(0, 230, 0, 48)
+	Row.BackgroundTransparency = 1
 	Row.LayoutOrder = layoutOrder
-	Row.Parent = parent
-	Instance.new("UICorner", Row).CornerRadius = UDim.new(0, 7)
 
 	local Label = Instance.new("TextLabel")
-	Label.Size = UDim2.new(1, -16, 0, 20)
-	Label.Position = UDim2.new(0, 8, 0, 3)
+	Label.Size = UDim2.new(1, -56, 0, 20)
 	Label.BackgroundTransparency = 1
-	Label.TextColor3 = Color3.fromRGB(220, 224, 234)
+	Label.Text = labelText .. ": " .. tostring(getgenv()[globalVar])
+	Label.TextColor3 = Color3.fromRGB(200, 200, 200)
 	Label.TextSize = 13
-	Label.Font = Enum.Font.SourceSansBold
+	Label.Font = Enum.Font.SourceSans
 	Label.TextXAlignment = Enum.TextXAlignment.Left
 	Label.Parent = Row
 
-	local MinusBtn = Instance.new("TextButton")
-	MinusBtn.Size = UDim2.new(0, 26, 0, 22)
-	MinusBtn.Position = UDim2.new(0, 8, 0, 26)
-	MinusBtn.BackgroundColor3 = Color3.fromRGB(52, 56, 70)
-	MinusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	MinusBtn.TextSize = 16
-	MinusBtn.Font = Enum.Font.SourceSansBold
-	MinusBtn.Text = "-"
-	MinusBtn.BorderSizePixel = 0
-	MinusBtn.Parent = Row
-	Instance.new("UICorner", MinusBtn).CornerRadius = UDim.new(0, 5)
+	local function makeStepBtn(symbol, offsetX)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(0, 24, 0, 20)
+		btn.Position = UDim2.new(1, offsetX, 0, 0)
+		btn.BackgroundColor3 = Color3.fromRGB(48, 48, 56)
+		btn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		btn.TextSize = 14
+		btn.Font = Enum.Font.SourceSansBold
+		btn.Text = symbol
+		btn.BorderSizePixel = 0
+		btn.Parent = Row
 
-	local PlusBtn = Instance.new("TextButton")
-	PlusBtn.Size = UDim2.new(0, 26, 0, 22)
-	PlusBtn.Position = UDim2.new(1, -34, 0, 26)
-	PlusBtn.BackgroundColor3 = Color3.fromRGB(52, 56, 70)
-	PlusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	PlusBtn.TextSize = 16
-	PlusBtn.Font = Enum.Font.SourceSansBold
-	PlusBtn.Text = "+"
-	PlusBtn.BorderSizePixel = 0
-	PlusBtn.Parent = Row
-	Instance.new("UICorner", PlusBtn).CornerRadius = UDim.new(0, 5)
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 4)
+		corner.Parent = btn
+		return btn
+	end
+
+	local MinusBtn = makeStepBtn("-", -52)
+	local PlusBtn = makeStepBtn("+", -24)
 
 	local SliderTrack = Instance.new("Frame")
-	SliderTrack.Size = UDim2.new(1, -86, 0, 6)
-	SliderTrack.Position = UDim2.new(0, 42, 0, 34)
-	SliderTrack.BackgroundColor3 = Color3.fromRGB(50, 54, 66)
+	SliderTrack.Size = UDim2.new(1, 0, 0, 6)
+	SliderTrack.Position = UDim2.new(0, 0, 0, 28)
+	SliderTrack.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
 	SliderTrack.BorderSizePixel = 0
 	SliderTrack.Parent = Row
-	Instance.new("UICorner", SliderTrack).CornerRadius = UDim.new(0, 3)
+
+	local TrackCorner = Instance.new("UICorner")
+	TrackCorner.CornerRadius = UDim.new(0, 3)
+	TrackCorner.Parent = SliderTrack
 
 	local SliderFill = Instance.new("Frame")
-	SliderFill.BackgroundColor3 = Color3.fromRGB(68, 128, 225)
+	SliderFill.BackgroundColor3 = Color3.fromRGB(65, 120, 200)
 	SliderFill.BorderSizePixel = 0
 	SliderFill.Parent = SliderTrack
-	Instance.new("UICorner", SliderFill).CornerRadius = UDim.new(0, 3)
+
+	local FillCorner = Instance.new("UICorner")
+	FillCorner.CornerRadius = UDim.new(0, 3)
+	FillCorner.Parent = SliderFill
 
 	local SliderBtn = Instance.new("TextButton")
 	SliderBtn.Size = UDim2.new(0, 14, 0, 14)
-	SliderBtn.BackgroundColor3 = Color3.fromRGB(245, 247, 252)
+	SliderBtn.Position = UDim2.new(0, -7, 0.5, -7)
+	SliderBtn.BackgroundColor3 = Color3.fromRGB(240, 240, 240)
 	SliderBtn.Text = ""
 	SliderBtn.BorderSizePixel = 0
 	SliderBtn.Parent = SliderTrack
-	Instance.new("UICorner", SliderBtn).CornerRadius = UDim.new(1, 0)
 
-	local function setSliderValue(rawValue)
+	local BtnCorner = Instance.new("UICorner")
+	BtnCorner.CornerRadius = UDim.new(1, 0)
+	BtnCorner.Parent = SliderBtn
+
+	local function applyValue(rawValue)
 		local clamped = math.clamp(roundValue(rawValue, isDecimal), minVal, maxVal)
 		getgenv()[globalVar] = clamped
 		Label.Text = labelText .. ": " .. tostring(clamped)
-		local pct = (clamped - minVal) / (maxVal - minVal)
-		SliderBtn.Position = UDim2.new(pct, -7, 0.5, -7)
-		SliderFill.Size = UDim2.new(pct, 0, 1, 0)
+
+		local percentage = (clamped - minVal) / (maxVal - minVal)
+		SliderBtn.Position = UDim2.new(percentage, -7, 0.5, -7)
+		SliderFill.Size = UDim2.new(percentage, 0, 1, 0)
 	end
 
-	setSliderValue(getgenv()[globalVar])
-	MinusBtn.MouseButton1Click:Connect(function() setSliderValue(getgenv()[globalVar] - stepVal) end)
-	PlusBtn.MouseButton1Click:Connect(function() setSliderValue(getgenv()[globalVar] + stepVal) end)
+	local function setSliderValue(percentage)
+		percentage = math.clamp(percentage, 0, 1)
+		local rawValue = minVal + (percentage * (maxVal - minVal))
+		applyValue(rawValue)
+	end
 
-	local dragConn, releaseConn
+	applyValue(getgenv()[globalVar])
+
+	MinusBtn.MouseButton1Click:Connect(function()
+		applyValue((tonumber(getgenv()[globalVar]) or minVal) - stepVal)
+	end)
+
+	PlusBtn.MouseButton1Click:Connect(function()
+		applyValue((tonumber(getgenv()[globalVar]) or minVal) + stepVal)
+	end)
+
+	local snapConnection
 	SliderBtn.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			if dragConn then dragConn:Disconnect() end
-			if releaseConn then releaseConn:Disconnect() end
-			dragConn = RunService.RenderStepped:Connect(function()
-				local mouseX = UserInputService:GetMouseLocation().X
-				local pct = math.clamp((mouseX - SliderTrack.AbsolutePosition.X) / math.max(SliderTrack.AbsoluteSize.X, 1), 0, 1)
-				setSliderValue(minVal + (pct * (maxVal - minVal)))
+			if snapConnection then snapConnection:Disconnect() end
+
+			snapConnection = RunService.RenderStepped:Connect(function()
+				local mousePos = UserInputService:GetMouseLocation().X
+				local trackStart = SliderTrack.AbsolutePosition.X
+				local trackWidth = SliderTrack.AbsoluteSize.X
+				local percentage = (mousePos - trackStart) / trackWidth
+				setSliderValue(percentage)
 			end)
-			releaseConn = UserInputService.InputEnded:Connect(function(endedInput)
-				if endedInput.UserInputType == Enum.UserInputType.MouseButton1 or endedInput.UserInputType == Enum.UserInputType.Touch then
-					if dragConn then dragConn:Disconnect() dragConn = nil end
-					if releaseConn then releaseConn:Disconnect() releaseConn = nil end
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					if snapConnection then
+						snapConnection:Disconnect()
+						snapConnection = nil
+					end
 				end
 			end)
 		end
 	end)
+
+	Row.Parent = parent
 end
 
-local function createToggleButton(parent, name, labelPrefix, globalVar, layoutOrder, onChanged)
+local function makeToggleButton(parent, name, text, initialState, layoutOrder, onToggle)
 	local btn = Instance.new("TextButton")
 	btn.Name = name
-	btn.Size = UDim2.new(1, -6, 0, 36)
-	btn.LayoutOrder = layoutOrder
+	btn.Size = UDim2.new(0, 230, 0, 32)
+	btn.BackgroundColor3 = initialState and Color3.fromRGB(50, 150, 80) or Color3.fromRGB(180, 50, 50)
 	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	btn.TextSize = 14
+	btn.TextSize = 13
 	btn.Font = Enum.Font.SourceSansBold
-	btn.BorderSizePixel = 0
+	btn.Text = text .. (initialState and ": ON" or ": OFF")
+	btn.LayoutOrder = layoutOrder
 	btn.Parent = parent
-	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
 
-	local function refresh()
-		local state = getgenv()[globalVar] == true
-		btn.Text = labelPrefix .. (state and ": ON" or ": OFF")
-		btn.BackgroundColor3 = state and Color3.fromRGB(46, 152, 86) or Color3.fromRGB(178, 56, 62)
-	end
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = btn
 
-	refresh()
 	btn.MouseButton1Click:Connect(function()
-		getgenv()[globalVar] = not getgenv()[globalVar]
-		refresh()
-		if onChanged then onChanged(getgenv()[globalVar]) end
+		local nextState = onToggle()
+		btn.Text = text .. (nextState and ": ON" or ": OFF")
+		btn.BackgroundColor3 = nextState and Color3.fromRGB(50, 150, 80) or Color3.fromRGB(180, 50, 50)
 	end)
 	return btn
 end
 
+-- Main Tab Controls
 createSliderRow(MainPage, "CooldownSlider", "Cooldown Delay (Sec)", "gatlingcooldown", 0.01, 0.5, 0.01, true, 1)
 createSliderRow(MainPage, "MultiplierSlider", "Bullet Multiplier", "multiplytimes", 1, 100, 1, false, 2)
-createToggleButton(MainPage, "NoRecoilButton", "NO RECOIL", "norecoil", 3)
 
-createToggleButton(VisualPage, "EspButton", "NPC ESP", "npcesp", 1)
-createToggleButton(VisualPage, "HighlightButton", "ESP Highlight", "espHighlight", 2)
-createToggleButton(VisualPage, "DistButton", "Distance Tag", "espDistance", 3)
-createToggleButton(VisualPage, "HealthButton", "Live Health", "espHealth", 4)
-
-local ColorButton = Instance.new("TextButton")
-ColorButton.Name = "ColorButton"
-ColorButton.Size = UDim2.new(1, -6, 0, 36)
-ColorButton.LayoutOrder = 5
-ColorButton.BackgroundColor3 = ESP_COLOR_PRESETS[currentColorIndex].Color
-ColorButton.TextColor3 = Color3.fromRGB(15, 15, 20)
-ColorButton.TextSize = 14
-ColorButton.Font = Enum.Font.SourceSansBold
-ColorButton.Text = "ESP Color: " .. ESP_COLOR_PRESETS[currentColorIndex].Name
-ColorButton.BorderSizePixel = 0
-ColorButton.Parent = VisualPage
-Instance.new("UICorner", ColorButton).CornerRadius = UDim.new(0, 7)
-
-ColorButton.MouseButton1Click:Connect(function()
-	currentColorIndex = (currentColorIndex % #ESP_COLOR_PRESETS) + 1
-	local preset = ESP_COLOR_PRESETS[currentColorIndex]
-	getgenv().espcolor = preset.Color
-	ColorButton.BackgroundColor3 = preset.Color
-	ColorButton.Text = "ESP Color: " .. preset.Name
+makeToggleButton(MainPage, "FastProjectileButton", "Fast Projectile", getgenv().fastprojectile, 3, function()
+	getgenv().fastprojectile = not getgenv().fastprojectile
+	return getgenv().fastprojectile
 end)
-local function formatHealthShort(val)
-	if not val or val <= 0 then return "--" end
-	if val >= 1000000 then return string.format("%.1fM", val / 1000000) end
-	if val >= 1000 then return string.format("%.1fk", val / 1000) end
-	return tostring(math.round(val))
+-- ESP Engine with Independent Highlight, Health & Distance Toggles
+local npcFolder = Workspace:WaitForChild("NPCs")
+local activeEsp = {}
+
+local function formatEspText(cleanName, info)
+	local lines = { cleanName }
+	local meta = {}
+
+	if getgenv().esphealth then
+		local hpText = info.MaxHealth > 0
+			and (formatHealthShort(info.CurrentHealth) .. "/" .. formatHealthShort(info.MaxHealth) .. " HP")
+			or (info.FormattedHealth .. " HP")
+		table.insert(meta, hpText)
+	end
+
+	if getgenv().espdistance then
+		table.insert(meta, info.FormattedDistance)
+	end
+
+	if #meta > 0 then
+		table.insert(lines, table.concat(meta, " | "))
+	end
+
+	return table.concat(lines, "\n")
 end
 
-local function createEspInstances(npc, primaryPart)
+local function refreshEspVisuals()
+	for npc, state in pairs(activeEsp) do
+		if state and npc and npc:IsDescendantOf(Workspace) then
+			if state.Highlight then
+				state.Highlight.Enabled = getgenv().esphighlight
+			end
+			if state.Billboard and state.Label then
+				state.Billboard.Enabled = true
+				local cleanName = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
+				local info = getNpcHealthAndDistance(npc)
+				state.Label.Text = formatEspText(cleanName, info)
+			end
+		end
+	end
+end
+
+local function cleanEspOf(npc)
+	if activeEsp[npc] then
+		activeEsp[npc].Running = false
+		if activeEsp[npc].Connections then
+			for _, conn in pairs(activeEsp[npc].Connections) do
+				conn:Disconnect()
+			end
+		end
+		if activeEsp[npc].Objects then
+			for _, object in pairs(activeEsp[npc].Objects) do
+				if object then object:Destroy() end
+			end
+		end
+		activeEsp[npc] = nil
+	end
+end
+
+local function applyEsp(npc)
+	if not npc:IsA("Model") or npc.Name == "Red" or npc.Name == "Blue" then return end
+
+	task.wait(0.1)
+	if not npc:IsDescendantOf(Workspace) or not getgenv().npcesp then return end
+
+	local primaryPart = getTargetPart(npc)
+	if not primaryPart then return end
+
+	cleanEspOf(npc)
+
 	local highlight = Instance.new("Highlight")
 	highlight.Name = "ESPHighlight_" .. npc.Name
 	highlight.Adornee = npc
-	highlight.FillColor = getgenv().espcolor
-	highlight.FillTransparency = 0.45
-	highlight.OutlineColor = getgenv().espcolor
+	highlight.FillColor = Color3.fromRGB(255, 65, 65)
+	highlight.FillTransparency = 0.5
+	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
 	highlight.OutlineTransparency = 0
-	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	highlight.Enabled = getgenv().npcesp and getgenv().espHighlight
-	highlight.Parent = EspHighlightFolder
+	highlight.Enabled = getgenv().esphighlight
+	highlight.Parent = ScreenGui
 
 	local billboard = Instance.new("BillboardGui")
 	billboard.Name = "ESPTag"
 	billboard.Adornee = primaryPart
-	billboard.Size = UDim2.new(0, 240, 0, 32)
+	billboard.Size = UDim2.new(0, 220, 0, 42)
 	billboard.StudsOffset = Vector3.new(0, 3.5, 0)
 	billboard.AlwaysOnTop = true
-	billboard.Enabled = getgenv().npcesp
-	billboard.Parent = EspBillboardFolder
+	billboard.Parent = ScreenGui
 
 	local infoLabel = Instance.new("TextLabel")
 	infoLabel.Size = UDim2.new(1, 0, 1, 0)
@@ -728,213 +613,145 @@ local function createEspInstances(npc, primaryPart)
 	infoLabel.Font = Enum.Font.SourceSansBold
 	infoLabel.TextStrokeTransparency = 0
 	infoLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-	infoLabel.Text = formatEnemyDisplayName(npc.Name):gsub("Enemy", ""):gsub("Unit", "")
+	infoLabel.TextWrapped = true
 	infoLabel.Parent = billboard
 
-	return highlight, billboard, infoLabel
+	local connections = {}
+	local state = {
+		Objects = { highlight, billboard },
+		Connections = connections,
+		Highlight = highlight,
+		Billboard = billboard,
+		Label = infoLabel,
+		Running = true,
+	}
+	activeEsp[npc] = state
+
+	local cleanName = npc.Name:gsub("Enemy", ""):gsub("Unit", "")
+
+	task.spawn(function()
+		while state.Running and npc:IsDescendantOf(Workspace) and getgenv().npcesp do
+			highlight.Enabled = getgenv().esphighlight
+			local info = getNpcHealthAndDistance(npc)
+			infoLabel.Text = formatEspText(cleanName, info)
+			task.wait(0.25)
+		end
+		cleanEspOf(npc)
+	end)
+
+	local ancestryConn = npc.AncestryChanged:Connect(function(_, parent)
+		if not parent then cleanEspOf(npc) end
+	end)
+	table.insert(connections, ancestryConn)
 end
 
-local function updateEntryTagText(npc, entry, dist)
-	if not entry or not entry.Label then return end
-	local curHp, maxHp = getNpcHealthPair(npc)
-	local shownHp = (curHp > 0 and curHp) or maxHp
-	if shownHp <= 0 then
-		shownHp = latestEnemyHealthByKey[entry.Key or normalizeEnemyKey(npc.Name)] or 0
-	end
-
-	local hpPart = getgenv().espHealth and (" [" .. formatHealthShort(shownHp) .. "]") or ""
-	local distPart = (getgenv().espDistance and dist) and (" [" .. tostring(math.round(dist)) .. "]") or ""
-	entry.Label.Text = entry.BaseName .. hpPart .. distPart
-end
-
-local function bindNonHumanoidHealthListeners(npc, entry)
-	if entry.HealthConns then return end
-	entry.HealthConns = {}
-
-	local function hookValueObj(inst)
-		if inst:IsA("NumberValue") or inst:IsA("IntValue") then
-			local keyLower = inst.Name:lower()
-			if CURRENT_HP_KEYS[keyLower] or MAX_HP_KEYS[keyLower] then
-				table.insert(entry.HealthConns, inst.Changed:Connect(function()
-					updateEntryTagText(npc, entry, entry.LastDist)
-				end))
+local function processNPCFolder(folder)
+	for _, item in pairs(folder:GetChildren()) do
+		if item:IsA("Model") then
+			if item.Name == "Red" or item.Name == "Blue" then
+				processNPCFolder(item)
+				item.ChildAdded:Connect(function(child)
+					if child:IsA("Model") then task.spawn(applyEsp, child) end
+				end)
+			else
+				task.spawn(applyEsp, item)
 			end
-		end
-	end
-
-	table.insert(entry.HealthConns, npc.AttributeChanged:Connect(function()
-		updateEntryTagText(npc, entry, entry.LastDist)
-	end))
-
-	for _, desc in ipairs(npc:GetDescendants()) do
-		hookValueObj(desc)
-	end
-
-	table.insert(entry.HealthConns, npc.DescendantAdded:Connect(function(desc)
-		hookValueObj(desc)
-		if desc:IsA("NumberValue") or desc:IsA("IntValue") then
-			updateEntryTagText(npc, entry, entry.LastDist)
-		end
-	end))
-end
-
-local function destroyEspEntry(npc)
-	local entry = espRegistry[npc]
-	if not entry then return end
-	if entry.HealthConns then
-		for _, conn in ipairs(entry.HealthConns) do
-			if conn.Connected then conn:Disconnect() end
-		end
-	end
-	if entry.Highlight then pcall(function() entry.Highlight:Destroy() end) end
-	if entry.Billboard then pcall(function() entry.Billboard:Destroy() end) end
-	espRegistry[npc] = nil
-end
-
-local function clearAllEspEntries()
-	for npc in pairs(espRegistry) do
-		destroyEspEntry(npc)
-	end
-end
-
-local function ensureEspForNpc(npc)
-	if not isNpcModel(npc) or not isNpcAlive(npc) then return end
-	local primaryPart = getTargetPart(npc)
-	if not primaryPart then return end
-
-	local entry = espRegistry[npc]
-	if not entry then
-		local hl, bb, lbl = createEspInstances(npc, primaryPart)
-		entry = {
-			BaseName = formatEnemyDisplayName(npc.Name):gsub("Enemy", ""):gsub("Unit", ""),
-			Key = normalizeEnemyKey(npc.Name),
-			Part = primaryPart,
-			Highlight = hl,
-			Billboard = bb,
-			Label = lbl,
-			LastDist = nil,
-		}
-		espRegistry[npc] = entry
-		bindNonHumanoidHealthListeners(npc, entry)
-	else
-		entry.Part = primaryPart
-		bindNonHumanoidHealthListeners(npc, entry)
-	end
-end
-
-local function scanExistingNpcs()
-	local folder = getNpcFolder()
-	if not folder then return end
-	for _, desc in ipairs(folder:GetDescendants()) do
-		if desc:IsA("Model") and not isTeamContainer(desc) and not isPlayerTowerModel(desc) then
-			getNpcHealthPair(desc)
-			if getgenv().npcesp and isNpcModel(desc) and isNpcAlive(desc) then
-				ensureEspForNpc(desc)
-			end
-		end
-	end
-end
-
-local function bindNpcFolderListener()
-	local folder = getNpcFolder()
-	if not folder then return end
-	if npcAddedConn then npcAddedConn:Disconnect() npcAddedConn = nil end
-	npcAddedConn = folder.DescendantAdded:Connect(function(desc)
-		if desc:IsA("Model") then
-			task.defer(function()
-				if desc.Parent and not isTeamContainer(desc) and not isPlayerTowerModel(desc) then
-					getNpcHealthPair(desc)
-					if getgenv().npcesp and isNpcModel(desc) and isNpcAlive(desc) then
-						ensureEspForNpc(desc)
-					end
-				end
+		elseif item:IsA("Folder") then
+			processNPCFolder(item)
+			item.ChildAdded:Connect(function(child)
+				if child:IsA("Model") then task.spawn(applyEsp, child) end
 			end)
 		end
-	end)
+	end
 end
 
-Workspace.ChildAdded:Connect(function(child)
-	if child.Name == "NPCs" then
-		currentNpcFolder = child
-		clearAllEspEntries()
-		bindNpcFolderListener()
-		task.defer(scanExistingNpcs)
+processNPCFolder(npcFolder)
+
+npcFolder.ChildAdded:Connect(function(child)
+	if child:IsA("Model") then
+		if child.Name == "Red" or child.Name == "Blue" then
+			processNPCFolder(child)
+			child.ChildAdded:Connect(function(grandchild)
+				if grandchild:IsA("Model") then task.spawn(applyEsp, grandchild) end
+			end)
+		else
+			task.spawn(applyEsp, child)
+		end
+	elseif child:IsA("Folder") then
+		processNPCFolder(child)
 	end
 end)
 
-bindNpcFolderListener()
-scanExistingNpcs()
-
-task.spawn(function()
-	while ScreenGui.Parent and isRunActive() do
-		scanExistingNpcs()
-		if getgenv().npcesp then
-			local origin = getOriginPosition()
-			local ranked = {}
-			for npc, entry in pairs(espRegistry) do
-				if not isNpcAlive(npc) then
-					destroyEspEntry(npc)
-				else
-					local part = (entry.Part and entry.Part.Parent) and entry.Part or getTargetPart(npc)
-					entry.Part = part
-					if part then
-						local dist = (part.Position - origin).Magnitude
-						entry.LastDist = dist
-						table.insert(ranked, { Npc = npc, Entry = entry, Part = part, Dist = dist })
-					end
-				end
-			end
-
-			table.sort(ranked, function(a, b) return a.Dist < b.Dist end)
-			for i, item in ipairs(ranked) do
-				local entry = item.Entry
-				if not entry.Highlight or not entry.Highlight.Parent or not entry.Billboard or not entry.Billboard.Parent then
-					entry.Highlight, entry.Billboard, entry.Label = createEspInstances(item.Npc, item.Part)
-				end
-				entry.Highlight.Adornee = item.Npc
-				entry.Highlight.FillColor = getgenv().espcolor
-				entry.Highlight.OutlineColor = getgenv().espcolor
-				entry.Highlight.Enabled = getgenv().espHighlight and (i <= MAX_ACTIVE_HIGHLIGHTS)
-
-				entry.Billboard.Adornee = item.Part
-				entry.Billboard.Enabled = true
-
-				updateEntryTagText(item.Npc, entry, item.Dist)
-			end
-		else
-			for _, entry in pairs(espRegistry) do
-				if entry.Highlight then entry.Highlight.Enabled = false end
-				if entry.Billboard then entry.Billboard.Enabled = false end
-			end
+-- Visuals Tab Controls
+makeToggleButton(VisualsPage, "EspButton", "NPC ESP", getgenv().npcesp, 1, function()
+	getgenv().npcesp = not getgenv().npcesp
+	if getgenv().npcesp then
+		processNPCFolder(npcFolder)
+	else
+		for npc in pairs(activeEsp) do
+			cleanEspOf(npc)
 		end
-		task.wait(0.15)
 	end
+	return getgenv().npcesp
+end)
+
+makeToggleButton(VisualsPage, "HighlightButton", "Highlight", getgenv().esphighlight, 2, function()
+	getgenv().esphighlight = not getgenv().esphighlight
+	refreshEspVisuals()
+	return getgenv().esphighlight
+end)
+
+makeToggleButton(VisualsPage, "HealthButton", "Health", getgenv().esphealth, 3, function()
+	getgenv().esphealth = not getgenv().esphealth
+	refreshEspVisuals()
+	return getgenv().esphealth
+end)
+
+makeToggleButton(VisualsPage, "DistanceButton", "Distance", getgenv().espdistance, 4, function()
+	getgenv().espdistance = not getgenv().espdistance
+	refreshEspVisuals()
+	return getgenv().espdistance
+end)
+
+task.defer(function()
+	resizeFrameForPage(currentTab == "Main" and MainPage or VisualsPage)
 end)
 
 ToggleButton.MouseButton1Click:Connect(function()
 	MainFrame.Visible = not MainFrame.Visible
 end)
 
-local dragging, activeDragInput, dragStart, startPos = false, nil, Vector3.zero, MainFrame.Position
+local dragging, dragInput, dragStart, startPos
+local function update(input)
+	local delta = input.Position - dragStart
+	MainFrame.Position = UDim2.new(
+		startPos.X.Scale, startPos.X.Offset + delta.X,
+		startPos.Y.Scale, startPos.Y.Offset + delta.Y
+	)
+end
+
 TitleLabel.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 		dragging = true
-		activeDragInput = input
 		dragStart = input.Position
 		startPos = MainFrame.Position
+
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+TitleLabel.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
 	end
 end)
 
 UserInputService.InputChanged:Connect(function(input)
-	if dragging and input == activeDragInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-		local delta = input.Position - dragStart
-		MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-	end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-	if input == activeDragInput then
-		dragging = false
-		activeDragInput = nil
+	if input == dragInput and dragging then
+		update(input)
 	end
 end)
